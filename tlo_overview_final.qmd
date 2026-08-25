@@ -1,0 +1,1252 @@
+---
+title: "tlo_overview_final"
+format: html
+editor: visual
+---
+
+TLO model
+
+## 1
+
+outputs saved in prediction folder in tlo_model
+
+deficit_1.py
+
+```{python}
+
+#
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+import re
+import numpy as np
+import pandas as pd
+import jellyfish
+from collections import Counter
+import os
+
+# ------------------------------------------------------------
+DF6_PATH   = "/rds/general/user/sr325/home/dissertation/regression_2/final_merged_dhis2_6.csv"
+TLO_DIR    = "/rds/general/user/sr325/home/dissertation/tlo_model/"
+RE_PATH    = "/rds/general/user/sr325/home/dissertation/regression_2/M1_random_intercepts.csv"
+M1_COEF    = "/rds/general/user/sr325/home/dissertation/regression_2/M1_2_coefficients.csv"
+M0_COEF    = "/rds/general/user/sr325/home/dissertation/regression_2/M0_2_coefficients.csv"
+OUTDIR     = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/"
+
+ANCHOR_YEAR = 2017
+THRESHOLD   = 99
+TRAIN_MAX_YEAR_C = 7   
+PROJ_MIN_YEAR = 2025
+PROJ_MAX_YEAR = 2040   
+
+COVAR_COLS = [
+    'ftype_clinic', 'ftype_dispensary', 'ftype_district_hospital', 'ftype_health_centre',
+    'ftype_health_post', 'ftype_other_hospital', 'ftype_rural_community_hospital',
+    'mowner_government_public', 'mowner_ngo', 'mowner_private_for_non_profit', 'mowner_private_for_profit',
+    'dist_chitipa', 'dist_dedza', 'dist_dowa', 'dist_karonga', 'dist_machinga', 'dist_mchinji',
+    'dist_mzimba_north', 'dist_mzimba_south', 'dist_neno', 'dist_nkhatabay', 'dist_nsanje',
+    'dist_ntcheu', 'dist_rumphi', 'dist_thyolo', 'dist_zomba',
+    'a109__latitude', 'a109__longitude',
+]
+
+LAGS = [1, 2, 3, 4, 9]
+
+SCENARIOS = {
+    "lowest":  ("ResourceFile_Precipitation_Disruptions_ssp245_lowest_monthly_prediction_weather_by_facility.csv",
+                "ResourceFile_Precipitation_Disruptions_ssp245_lowest_window_prediction_weather_by_facility.csv"),
+    "mean":    ("ResourceFile_Precipitation_Disruptions_ssp245_mean_monthly_prediction_weather_by_facility.csv",
+                "ResourceFile_Precipitation_Disruptions_ssp245_mean_window_prediction_weather_by_facility.csv"),
+    "highest": ("ResourceFile_Precipitation_Disruptions_ssp245_highest_monthly_prediction_weather_by_facility.csv",
+                "ResourceFile_Precipitation_Disruptions_ssp245_highest_window_prediction_weather_by_facility.csv"),
+}
+
+os.makedirs(OUTDIR, exist_ok=True)
+
+
+# --------------------------------------------------------------
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"&", " and ", name)
+    name = re.sub(r"\bst\b\.?", "saint", name)
+    name = re.sub(r"\bprivate\b", "pvt", name)
+    name = re.sub(r"\(com\)\s*$", "", name)
+    name = re.sub(r"[^\w\s]", "", name)
+    name = re.sub(r"\s+", "_", name)
+    return name.strip("_")
+
+
+def load_clean_long(filename, value_name):
+    df = pd.read_csv(TLO_DIR + filename)
+    df = df.rename(columns={df.columns[0]: "period"})
+    df.columns = ["period"] + [normalise_name_full(c) for c in df.columns[1:]]
+
+    norm_counts = Counter(df.columns[1:])
+    collisions  = {n for n, c in norm_counts.items() if c > 1}
+    if collisions:
+        print(f"  [{value_name}] {len(collisions)} normalised names duplicated; keeping first of each")
+    df = df.loc[:, ~df.columns.duplicated()]
+
+    dupes = df.columns[1:][df.columns[1:].duplicated()].tolist()
+    assert not dupes, f"[{value_name}] still duplicated after dedup: {dupes}"
+    print(f"  [{value_name}] facilities after dedup: {df.shape[1] - 1}")
+
+    long = df.melt(id_vars="period", var_name="fname_norm", value_name=value_name)
+    long[["year", "month_no"]] = long["period"].str.split("-", expand=True).astype(int)
+    long["time_index"] = (long["year"] - ANCHOR_YEAR) * 12 + long["month_no"]
+    return long
+
+
+def fuzzy_match_facilities(proj_facilities, model_facilities):
+    matches = []
+    for proj_name in proj_facilities:
+        best_match, best_score = None, -1
+        for fname in model_facilities:
+            dist  = jellyfish.damerau_levenshtein_distance(proj_name, fname)
+            score = (1 - dist / max(len(proj_name), len(fname))) * 100
+            if score > best_score:
+                best_score, best_match = score, fname
+        matches.append({"proj_name": proj_name, "matched_fname": best_match,
+                        "score": round(best_score, 2)})
+    match_df     = pd.DataFrame(matches)
+    good_matches = match_df[match_df["score"] >= THRESHOLD].copy()
+    poor_matches = match_df[match_df["score"] <  THRESHOLD].copy()
+    print(f"  Good matches (>= {THRESHOLD}): {len(good_matches)} | Poor: {len(poor_matches)}")
+
+    target_counts = good_matches["matched_fname"].value_counts()
+    dup_targets   = target_counts[target_counts > 1].index.tolist()
+    if dup_targets:
+        print(f"  Dropping {len(dup_targets)} model facilities claimed by >1 projection facility")
+        good_matches = good_matches[~good_matches["matched_fname"].isin(dup_targets)].copy()
+
+    print(f"  Unique accepted matches: {len(good_matches)}")
+    return good_matches
+
+
+def apply_model(df, coefs, precip_terms):
+    pred = coefs["Intercept"] + df["u_facility"].values
+    pred += coefs["year_c"] * TRAIN_MAX_YEAR_C   # trend held fixed at 2024
+
+    for k in range(2, 13):
+        name = f"C(month_no)[T.{k}]"
+        if name in coefs.index:
+            pred += coefs[name] * (df["month_no"].values == k)
+
+    for term in COVAR_COLS + precip_terms:
+        if term in coefs.index:
+            pred += coefs[term] * df[term].values
+        else:
+            print("  WARNING: no coefficient found for", term)
+
+    return pred
+
+
+# -- load shared inputs once ----------------------------------------------
+df6 = pd.read_csv(DF6_PATH)
+model_facilities = df6["fname_norm"].unique().tolist()
+print("model facilities (df6):", df6["fname_norm"].nunique())
+
+facility_covars = (
+    df6[["fname_norm"] + COVAR_COLS].drop_duplicates(subset="fname_norm").copy()
+)
+u_facility = pd.read_csv(RE_PATH) 
+m1_coefs = pd.read_csv(M1_COEF).set_index("variable")["coef"]
+m0_coefs = pd.read_csv(M0_COEF).set_index("variable")["coef"]
+
+
+def process_scenario(scenario_name, monthly_file, window_file):
+    print(f"\n=== {scenario_name} ===")
+    monthly_long = load_clean_long(monthly_file, "monthly_precip")
+    window_long  = load_clean_long(window_file, "max5_precip")
+
+    ssp_long = monthly_long.merge(
+        window_long[["period", "fname_norm", "max5_precip"]],
+        on=["period", "fname_norm"], how="inner",
+    )
+    print("  combined long shape:", ssp_long.shape,
+          "| facilities:", ssp_long["fname_norm"].nunique())
+
+    proj_facilities = sorted(ssp_long["fname_norm"].unique().tolist())
+    good_matches = fuzzy_match_facilities(proj_facilities, model_facilities)
+
+    matched = ssp_long.merge(
+        good_matches[["proj_name", "matched_fname"]],
+        left_on="fname_norm", right_on="proj_name", how="inner",
+    ).drop(columns=["proj_name", "fname_norm"])
+
+    matched = matched.merge(
+        facility_covars, left_on="matched_fname", right_on="fname_norm", how="left",
+    ).drop(columns="fname_norm")
+
+    matched = matched.merge(
+        u_facility, left_on="matched_fname", right_on="fname_norm", how="left",
+    ).drop(columns="fname_norm")
+
+    n_fac = matched["matched_fname"].nunique()
+    print("  final matched shape:", matched.shape, "| facilities:", n_fac)
+    print("  rows missing u_facility:", matched["u_facility"].isna().sum())
+    print("  rows missing covariates:", matched[COVAR_COLS].isna().any(axis=1).sum())
+
+    # lag precipitation terms
+    matched = matched.sort_values(["matched_fname", "time_index"]).reset_index(drop=True)
+    for base in ["monthly_precip", "max5_precip"]:
+        for L in LAGS:
+            matched[f"{base}_lag{L}"] = matched.groupby("matched_fname")[base].shift(L)
+
+    matched = matched[(matched["year"] >= PROJ_MIN_YEAR) & (matched["year"] <= PROJ_MAX_YEAR)].reset_index(drop=True)
+    lag_cols = [f"{b}_lag{L}" for b in ["monthly_precip", "max5_precip"] for L in LAGS]
+    print("  earliest period kept:", matched["period"].min())
+    print("  latest period kept:", matched["period"].max())
+    print("  rows with any NaN lag:", matched[lag_cols].isna().any(axis=1).sum())
+
+    precip_terms = [c for c in matched.columns if "precip" in c]  # 12 terms, contemporaneous + lags
+
+    df = matched.copy()
+
+    df["pred_log_epi_M1"] = apply_model(df, m1_coefs, precip_terms)
+    df["pred_epi_M1"]     = np.expm1(df["pred_log_epi_M1"])
+
+    df["pred_log_epi_M0"] = apply_model(df, m0_coefs, [])
+    df["pred_epi_M0"]     = np.expm1(df["pred_log_epi_M0"])
+
+    df["deficit_epi"] = df["pred_epi_M0"] - df["pred_epi_M1"]
+
+    print("  pred_epi_M1:", df["pred_epi_M1"].describe()[["mean", "min", "max"]].to_dict())
+    print("  pred_epi_M0:", df["pred_epi_M0"].describe()[["mean", "min", "max"]].to_dict())
+    print("  deficit_epi:", df["deficit_epi"].describe()[["mean", "min", "max"]].to_dict())
+
+    df["scenario"] = scenario_name
+
+    id_cols = ["scenario", "matched_fname", "period", "year", "month_no", "time_index"]
+    out_cols = id_cols + ["pred_log_epi_M1", "pred_epi_M1",
+                           "pred_log_epi_M0", "pred_epi_M0", "deficit_epi"]
+
+    out_path = OUTDIR + f"ssp245_{scenario_name}_predictions_deficit.csv"
+    df[out_cols].to_csv(out_path, index=False)
+    print("  saved:", out_path, "| shape:", df[out_cols].shape)
+
+    return df[out_cols]
+
+
+# ------------------------------------------------------
+frames = []
+for name, (monthly_file, window_file) in SCENARIOS.items():
+    frames.append(process_scenario(name, monthly_file, window_file))
+
+combined = pd.concat(frames, ignore_index=True)
+combined.to_csv(OUTDIR + "ssp245_all_predictions_deficit.csv", index=False)
+print("\nsaved combined:", OUTDIR + "ssp245_all_predictions_deficit.csv", "| shape:", combined.shape)
+
+# ---------------
+def yearly_summary(df):
+    y = (
+        df.groupby(["scenario", "year"])
+          .agg(sum_pred_epi_M1 = ("pred_epi_M1", "sum"),
+               sum_pred_epi_M0 = ("pred_epi_M0", "sum"),
+               net_deficit     = ("deficit_epi", "sum"),
+               mean_deficit    = ("deficit_epi", "mean"))
+          .reset_index()
+    )
+    y["proportional_deficit_pct"] = y["net_deficit"] / y["sum_pred_epi_M0"] * 100
+    return y
+
+yearly_all = yearly_summary(combined).sort_values(["scenario", "year"])
+yearly_all.to_csv(OUTDIR + "ssp245_all_yearly_deficit_2025_2040.csv", index=False)
+
+yearly_wide = (
+    yearly_all.pivot(index="year", columns="scenario", values="mean_deficit")
+    .reset_index()
+)
+yearly_wide.columns.name = None
+yearly_wide = yearly_wide.rename(
+    columns={c: f"mean_deficit_{c}" for c in yearly_wide.columns if c != "year"}
+)
+yearly_wide = yearly_wide[["year", "mean_deficit_lowest", "mean_deficit_mean",
+                           "mean_deficit_highest"]]
+yearly_wide.to_csv(OUTDIR + "ssp245_yearly_mean_deficit_wide_2025_2040.csv", index=False)
+print
+
+```
+
+## 2
+
+from deficit folder and outputs saved there
+
+deficit_2.py
+
+```{python}
+import os
+import numpy as np
+import pandas as pd
+
+# -- paths ------------------------------------------------------------------
+DHIS2_3_PATH = "/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_3.csv"
+PRED_DIR     = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/"  # where script 1 (deficit_1.py) saves its output
+DEFICIT_PATH = PRED_DIR + "ssp245_all_predictions_deficit.csv"
+OUTDIR       = "/rds/general/user/sr325/home/dissertation/tlo_model/deficit/"      # where this script's outputs go
+os.makedirs(OUTDIR, exist_ok=True)
+
+DISTRICT_AGGREGATION = {
+    "mzimba_north": "mzimba",
+    "mzimba_south": "mzimba",
+}
+dhis2_3 = pd.read_csv(DHIS2_3_PATH)
+print("final_merged_dhis2_3 shape:", dhis2_3.shape)
+
+def normalise_categorical(s):
+    return s.astype(str).str.lower().str.strip().str.replace(r"\s+", "_", regex=True)
+
+facility_district = dhis2_3[["Fname_norm", "Dist", "A110"]].drop_duplicates(subset="Fname_norm").copy()
+facility_district = facility_district.rename(columns={"Fname_norm": "fname_norm"})
+
+print("\nraw unique Dist values (pre-normalisation, pre-aggregation):")
+print(sorted(facility_district["Dist"].dropna().unique().tolist()))
+print("\nraw unique A110 (region) values (pre-normalisation):")
+print(sorted(facility_district["A110"].dropna().unique().tolist()))
+
+facility_district["district"] = normalise_categorical(facility_district["Dist"])
+facility_district["district"] = facility_district["district"].replace(DISTRICT_AGGREGATION)
+facility_district["region"]   = normalise_categorical(facility_district["A110"])
+
+
+dupe_check = dhis2_3.groupby("Fname_norm")[["Dist", "A110"]].nunique()
+n_inconsistent = (dupe_check > 1).any(axis=1).sum()
+
+facility_district = facility_district[["fname_norm", "district", "region"]]
+
+print("\nfacilities per district (after Mzimba aggregation):")
+print(facility_district["district"].value_counts())
+
+
+# -- 2
+deficit = pd.read_csv(DEFICIT_PATH)
+print("\ndeficit data shape:", deficit.shape, "| scenarios:", deficit["scenario"].unique())
+
+
+m0_check = deficit.pivot_table(
+    index=["matched_fname", "year", "month_no"], columns="scenario", values="pred_epi_M0"
+)
+m0_diffs = m0_check[["lowest", "mean", "highest"]].max(axis=1) - m0_check[["lowest", "mean", "highest"]].min(axis=1)
+print("max discrepancy in pred_epi_M0 across scenarios:", m0_diffs.max()) #is 0.0
+assert m0_diffs.max() < 1e-6, "pred_epi_M0 unexpectedly differs by scenario -- check M0 application"
+
+m0_baseline = (
+    deficit[deficit["scenario"] == "mean"]
+    .groupby("matched_fname")["pred_epi_M0"].sum()
+    .rename("total_pred_epi_M0_2025_2040")
+    .reset_index()
+)
+
+m0_baseline = m0_baseline.merge(
+    facility_district, left_on="matched_fname", right_on="fname_norm", how="left"
+).drop(columns="fname_norm")
+
+n_missing_district = m0_baseline["district"].isna().sum()
+print(f"\nfacilities in deficit output missing a district: {n_missing_district}")
+
+m0_baseline["district_total_M0"] = m0_baseline.groupby("district")["total_pred_epi_M0_2025_2040"].transform("sum")
+m0_baseline["weight"] = m0_baseline["total_pred_epi_M0_2025_2040"] / m0_baseline["district_total_M0"]
+
+#
+weight_check = m0_baseline.groupby("district")["weight"].sum()
+print("weight sums per district (should all be ~1):")
+print(weight_check.describe())
+
+weights = m0_baseline[["matched_fname", "district", "region", "weight", "total_pred_epi_M0_2025_2040"]]
+weights.to_csv(OUTDIR + "facility_district_weights.csv", index=False)
+print("\nsaved facility weights:", OUTDIR + "facility_district_weights.csv", "| shape:", weights.shape)
+
+
+# -- 3. weighted mean deficit per district-month, per scenario
+deficit_w = deficit.merge(
+    weights[["matched_fname", "district", "region", "weight"]], on="matched_fname", how="inner"
+)
+print("\ndeficit_w shape after merging weights:", deficit_w.shape,
+      "(dropped", deficit.shape[0] - deficit_w.shape[0], "rows without a district match)")
+
+def weighted_mean_deficit(g):
+    return np.average(g["deficit_epi"], weights=g["weight"])
+
+district_month = (
+    deficit_w.groupby(["scenario", "region", "district", "year", "month_no"])
+    .apply(weighted_mean_deficit)
+    .rename("weighted_mean_deficit_epi")
+    .reset_index()
+)
+district_month["date"] = pd.to_datetime(
+    district_month["year"].astype(str) + "-" + district_month["month_no"].astype(str) + "-01"
+)
+district_month = district_month.sort_values(["scenario", "district", "date"])
+
+out_path = OUTDIR + "district_month_weighted_deficit_2025_2040.csv"
+district_month.to_csv(out_path, index=False)
+print("\nsaved district-month weighted deficit:", out_path, "| shape:", district_month.shape)
+
+print("\nquick check -- weighted_mean_deficit_epi summary by scenario:")
+print(district_month.groupby("scenario")["weighted_mean_deficit_epi"].describe()[["mean", "min", "max"]])
+```
+
+## 3_a
+
+tlo_projection
+
+```{python}
+
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+import argparse
+from pathlib import Path
+from typing import Tuple
+
+import pandas as pd
+
+from tlo import Date
+from tlo.analysis.utils import (
+    compute_summary_statistics,
+    extract_results,
+)
+
+# --
+DEFAULT_RESULTS_PATH = Path('/rds/general/user/sr325/home/dissertation/tlo_projections/epi_status_quo_vs_perfect_world-2026-06-11T151326Z')
+DEFAULT_OUTPUT_PATH = Path('/rds/general/user/sr325/home/dissertation/tlo_projections/')
+# ------------------------------------------------------------------------------
+
+TARGET_PERIOD = (Date(2025, 1, 1), Date(2041, 1, 1))
+
+DRAW_NAMES = ('Business As Usual', 'Perfect World')
+
+EPI_TREATMENT_IDS = {
+    'Epi_Childhood_Bcg',            # BCG
+    'Epi_Childhood_Opv',            # OPV (polio)
+    'Epi_Childhood_DtpHibHep',      # pentavalent (one HSI -> dtp + hib + hep)
+    'Epi_Childhood_Rota',           # rotavirus
+    'Epi_Childhood_Pneumo',         # pneumococcal
+    'Epi_Childhood_MeaslesRubella', # measles (+ rubella from 2018)
+    'Epi_Adolescent_Hpv',           # HPV
+    'Epi_Pregnancy_Td',             # tetanus/diphtheria
+}
+
+
+def apply(results_folder: Path, output_folder: Path):
+    def get_parameter_names_from_scenario_file() -> Tuple[str]:
+        return DRAW_NAMES
+
+    def get_epi_counts_by_facility_month(_df) -> pd.Series:
+        mask = pd.to_datetime(_df['date']).between(*TARGET_PERIOD)
+        sub = _df.loc[mask].copy()
+        sub['year'] = pd.to_datetime(sub['date']).dt.year
+        sub['month'] = pd.to_datetime(sub['date']).dt.month
+
+        records = []
+        for _, row in sub.iterrows():
+            year, month = row['year'], row['month']
+            for key, count in row['counts'].items():
+                facility, treatment_id = key.rsplit(':', 1)
+                if treatment_id in EPI_TREATMENT_IDS:
+                    records.append((year, month, facility, count))
+
+        if not records:
+            return pd.Series(
+                dtype=float,
+                index=pd.MultiIndex.from_tuples([], names=['year', 'month', 'facility'])
+            )
+
+        long = pd.DataFrame(records, columns=['year', 'month', 'facility', 'count'])
+        s = (
+            long.groupby(['year', 'month', 'facility'])['count']
+            .sum()
+            .astype(float)
+        )
+        return s
+
+    def set_param_names_as_column_index_level_0(_df):
+        """Relabel the draw level (0) of the column MultiIndex with readable scenario names."""
+        ordered_param_names = {i: x for i, x in enumerate(param_names)}
+        names_level0 = [ordered_param_names.get(col) for col in _df.columns.levels[0]]
+        assert len(names_level0) == len(_df.columns.levels[0])
+        _df.columns = _df.columns.set_levels(names_level0, level=0)
+        return _df
+
+    param_names = get_parameter_names_from_scenario_file()
+
+    raw_counts = extract_results(
+        results_folder,
+        module='tlo.methods.healthsystem.summary',
+        key='hsi_event_counts_by_facility_monthly',
+        custom_generate_series=get_epi_counts_by_facility_month,
+        do_scaling=True,  # scaled to national population
+    ).pipe(set_param_names_as_column_index_level_0)
+
+    print(raw_counts.columns.get_level_values('draw').nunique(), "draws")
+    print(raw_counts.columns.get_level_values('run').nunique(), "runs per draw")
+    print("rows (year x month x facility):", raw_counts.shape[0])
+
+    # 2
+    summary = compute_summary_statistics(
+        raw_counts,
+        central_measure='mean',
+        width_of_range=0.95,
+        use_standard_error=True,
+    )
+
+    # 3. Save
+    output_folder.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(output_folder / 'epi_hsi_counts_by_facility_month_summary.csv')
+    tidy = (
+        summary.stack(level=['draw', 'stat'])
+        .rename('count')
+        .reset_index()
+    )
+    tidy = tidy.rename(columns={'level_0': 'year', 'level_1': 'month', 'level_2': 'facility',
+                                'draw': 'scenario'})
+    tidy.to_csv(output_folder / 'epi_hsi_counts_by_facility_month_long.csv', index=False)
+
+    print(summary.head(16))
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Per-facility per-month EPI HSI event counts per draw with 95% CI across runs",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--output-path", type=Path, default=DEFAULT_OUTPUT_PATH, required=False)
+    parser.add_argument("--results-path", type=Path, default=DEFAULT_RESULTS_PATH, required=False)
+    args = parser.parse_args()
+
+    results_path = args.results_path
+    output_path = results_path if args.output_path is None else args.output_path
+
+    apply(
+        results_folder=results_path,
+        output_folder=output_path,
+    )
+
+```
+
+3b
+
+```{bash}
+#!/bin/bash -l
+#PBS -l walltime=02:00:00
+#PBS -l select=1:ncpus=1:mem=16gb
+#PBS -N extract_epi_facility_month
+#PBS -j oe
+ 
+module purge
+module load miniforge/3
+ 
+cd /rds/general/user/sr325/home/dissertation/tlo_projections
+eval "$(~/miniforge3/bin/conda shell.bash hook)"
+conda activate r413
+ 
+which conda
+which python
+ 
+python extract_epi_hsi_by_facility_month.py
+```
+
+this made: epi_hsi_counts_by_facility_month_long.csv
+
+## 3_b
+
+3_from extract_epi_hsi_by_facility_month.py
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+import argparse
+from pathlib import Path
+from typing import Tuple
+
+import pandas as pd
+
+from tlo import Date
+from tlo.analysis.utils import (
+    compute_summary_statistics,
+    extract_results,
+)
+
+# ----------------------------------------------------------
+DEFAULT_RESULTS_PATH = Path('/rds/general/user/sr325/home/dissertation/tlo_projections/epi_status_quo_vs_perfect_world-2026-06-11T151326Z')
+DEFAULT_OUTPUT_PATH = Path('/rds/general/user/sr325/home/dissertation/tlo_projections/')
+# ------------------------------------------------------------------------------
+.
+TARGET_PERIOD = (Date(2025, 1, 1), Date(2041, 1, 1))
+DRAW_NAMES = ('Business As Usual', 'Perfect World')
+
+# The EPI TREATMENT_IDs
+EPI_TREATMENT_IDS = {
+    'Epi_Childhood_Bcg',            # BCG
+    'Epi_Childhood_Opv',            # OPV (polio)
+    'Epi_Childhood_DtpHibHep',      # pentavalent (one HSI -> dtp + hib + hep)
+    'Epi_Childhood_Rota',           # rotavirus
+    'Epi_Childhood_Pneumo',         # pneumococcal
+    'Epi_Childhood_MeaslesRubella', # measles (+ rubella from 2018)
+    'Epi_Adolescent_Hpv',           # HPV
+    'Epi_Pregnancy_Td',             # tetanus/diphtheria
+}
+
+
+def apply(results_folder: Path, output_folder: Path):
+
+    def get_parameter_names_from_scenario_file() -> Tuple[str]:
+        return DRAW_NAMES
+
+    def get_epi_counts_by_facility_month(_df) -> pd.Series:
+        mask = pd.to_datetime(_df['date']).between(*TARGET_PERIOD)
+        sub = _df.loc[mask].copy()
+        sub['year'] = pd.to_datetime(sub['date']).dt.year
+        sub['month'] = pd.to_datetime(sub['date']).dt.month
+
+        records = []
+        for _, row in sub.iterrows():
+            year, month = row['year'], row['month']
+            for key, count in row['counts'].items():
+
+                facility, treatment_id = key.rsplit(':', 1)
+                if treatment_id in EPI_TREATMENT_IDS:
+                    records.append((year, month, facility, count))
+
+        if not records:
+            return pd.Series(
+                dtype=float,
+                index=pd.MultiIndex.from_tuples([], names=['year', 'month', 'facility'])
+            )
+
+        long = pd.DataFrame(records, columns=['year', 'month', 'facility', 'count'])
+        s = (
+            long.groupby(['year', 'month', 'facility'])['count']
+            .sum()
+            .astype(float)
+        )
+        return s
+
+    def set_param_names_as_column_index_level_0(_df):
+      ordered_param_names = {i: x for i, x in enumerate(param_names)}
+        names_level0 = [ordered_param_names.get(col) for col in _df.columns.levels[0]]
+        assert len(names_level0) == len(_df.columns.levels[0])
+        _df.columns = _df.columns.set_levels(names_level0, level=0)
+        return _df
+
+    param_names = get_parameter_names_from_scenario_file()
+
+    raw_counts = extract_results(
+        results_folder,
+        module='tlo.methods.healthsystem.summary',
+        key='hsi_event_counts_by_facility_monthly',
+        custom_generate_series=get_epi_counts_by_facility_month,
+        do_scaling=True,  # scaled to national population
+    ).pipe(set_param_names_as_column_index_level_0)
+
+    print(raw_counts.columns.get_level_values('draw').nunique(), "draws")
+    print(raw_counts.columns.get_level_values('run').nunique(), "runs per draw")
+    print("rows (year x month x facility):", raw_counts.shape[0])
+
+    summary = compute_summary_statistics(
+        raw_counts,
+        central_measure='mean',
+        width_of_range=0.95,
+        use_standard_error=True,
+    )
+
+    # 3. Save
+    output_folder.mkdir(parents=True, exist_ok=True)
+
+    summary.to_csv(output_folder / 'epi_hsi_counts_by_facility_month_summary.csv')
+    tidy = (
+        summary.stack(level=['draw', 'stat'])
+        .rename('count')
+        .reset_index()
+    )
+    tidy = tidy.rename(columns={'level_0': 'year', 'level_1': 'month', 'level_2': 'facility',
+                                'draw': 'scenario'})
+    tidy.to_csv(output_folder / 'epi_hsi_counts_by_facility_month_long.csv', index=False)
+
+    print(summary.head(16))
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Per-facility per-month EPI HSI event counts per draw with 95% CI across runs",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--output-path", type=Path, default=DEFAULT_OUTPUT_PATH, required=False)
+    parser.add_argument("--results-path", type=Path, default=DEFAULT_RESULTS_PATH, required=False)
+    args = parser.parse_args()
+
+    results_path = args.results_path
+    output_path = results_path if args.output_path is None else args.output_path
+
+    apply(
+        results_folder=results_path,
+        output_folder=output_path,
+    )
+
+```
+
+run extract_epi_hsi_by_facility_month.py using extract_epi_hsi_by_facility_month.sh
+
+```{bash}
+#!/bin/bash -l
+#PBS -l walltime=03:00:00
+#PBS -l select=1:ncpus=1:mem=24gb
+#PBS -N extract_epi_facility_month
+#PBS -j oe
+
+module purge
+module load miniforge/3
+
+cd /rds/general/user/sr325/home/dissertation/tlo_projections
+eval "$(~/miniforge3/bin/conda shell.bash hook)"
+conda activate r413
+
+which conda
+which python
+
+python extract_epi_hsi_by_facility_month.py
+```
+
+use epi_hsi_counts_by_facility_month_long.csv going forward
+
+## 4_district_matching
+
+4_preprocessing_lat_long.py
+
+preprocessing for facilities_with_lat_long_region.csv for matching facilities from projection in epi_hsi_counts_by_facility_month_long.csv to a district
+
+```{python}
+import pandas as pd
+import re
+
+
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"&", " and ", name)
+    name = re.sub(r"\bst\b\.?", "saint", name)      
+    name = re.sub(r"\bprivate\b", "pvt", name)
+    name = re.sub(r"\(com\)\s*$", "", name)          
+    name = re.sub(r"[^\w\s]", "", name)              
+    name = re.sub(r"\s+", "_", name)                
+    return name.strip("_")
+
+
+REGION_MAP = {
+    "CENTER": "center",
+    "NORTH": "north",
+    "SOUTH": "south",
+}
+
+RAW_COLS = [
+    "Fname", "newfacility", "A110", "Zonename", "Dist", "Ftype", "Resid",
+    "A106", "Mowner", "A113", "A105", "A109__Altitude", "A109__Latitude",
+    "A109__Longitude", "A109__Accuracy",
+]
+
+SRC_PATH = "/rds/general/user/sr325/home/dissertation/original_dataset/facilities_with_lat_long_region.csv"
+OUT_PATH = "/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/facility_subset_renormalised.csv"
+
+
+def main():
+    facility = pd.read_csv(SRC_PATH, index_col=0, low_memory=False)
+    facility_subset = facility[RAW_COLS].copy().reset_index(drop=True)
+
+    facility_subset["Fname_norm"] = facility_subset["Fname"].apply(normalise_name_full)
+    facility_subset["Region_norm"] = facility_subset["A110"].map(REGION_MAP)
+
+    facility_subset["Dist_norm"] = (
+        facility_subset["Dist"]
+        .str.strip()
+        .str.lower()
+        .str.replace(r"\s+", "_", regex=True)
+    )
+
+    def clean_for_dup_check(s):
+        s = str(s).replace("\xa0", " ")
+        s = re.sub(r"\s+", " ", s.strip())
+        return s.lower()
+
+    facility_subset["_dup_check"] = facility_subset["Fname"].apply(clean_for_dup_check)
+
+    norm_counts = facility_subset["Fname_norm"].value_counts()
+    colliding_norms = norm_counts[norm_counts > 1].index
+
+    drop_ambiguous_idx = []
+    drop_duplicate_idx = []
+    for norm_name in colliding_norms:
+        group = facility_subset[facility_subset["Fname_norm"] == norm_name]
+        if group["_dup_check"].nunique() == 1:
+            drop_duplicate_idx.extend(group.index[1:].tolist())
+        else:
+            drop_ambiguous_idx.extend(group.index.tolist())
+
+    facility_subset = facility_subset.drop(index=drop_duplicate_idx + drop_ambiguous_idx)
+    facility_subset = facility_subset.drop(columns=["_dup_check"]).reset_index(drop=True)
+
+    unmapped_region = facility_subset[facility_subset["Region_norm"].isna()]
+    if len(unmapped_region):
+        print(f"WARNING: {len(unmapped_region)} rows have an unmapped A110 region value")
+
+    facility_subset.to_csv(OUT_PATH, index=False)
+    print(f"\nsaved: {OUT_PATH}")
+
+if __name__ == "__main__":
+    main()
+
+```
+
+Matching facilities to districts from 4_matching_facility_district.py
+
+Match TLO facility names (from epi_hsi_counts_by_facility_month_long.csv) against facilities_lat_long_region (facility_subset_renormalised.csv) to attach a district to each TLO facility
+
+Makes tlo_facility_district_matches.csv
+
+```{python}
+import pandas as pd
+import re
+import jellyfish
+
+THRESHOLD = 99
+
+
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"&", " and ", name)
+    name = re.sub(r"\bst\b\.?", "saint", name)
+    name = re.sub(r"\bprivate\b", "pvt", name)
+    name = re.sub(r"\(com\)\s*$", "", name)
+    name = re.sub(r"[^\w\s]", "", name)
+    name = re.sub(r"\s+", "_", name)
+    return name.strip("_")
+
+
+# ────────────────────────────────────────────────────
+tlo = pd.read_csv(
+    "/rds/general/user/sr325/home/dissertation/tlo_projections/epi_hsi_counts_by_facility_month_long.csv"
+)
+tlo_facilities = sorted(tlo["facility"].unique())
+tlo_facilities_norm = [normalise_name_full(f) for f in tlo_facilities]
+print(f"TLO facility names: {len(tlo_facilities)}")
+
+# ──────────────────────────────────────────────────────────
+latlong = pd.read_csv(
+    "/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/facility_subset_renormalised.csv"
+)
+latlong_names_norm = latlong["Fname_norm"].tolist()
+print(f"facilities_lat_long_region facility names: {len(latlong_names_norm)}")
+
+# ── Damerau-Levenshtein matching──
+def match_facilities(tlo_names_norm, tlo_names_raw, target_df, target_norm_col):
+    rows = []
+    for tlo_raw, tlo_norm in zip(tlo_names_raw, tlo_names_norm):
+        best_score, best_idx = -1, None
+        for j, target_name in enumerate(target_df[target_norm_col]):
+            dist = jellyfish.damerau_levenshtein_distance(tlo_norm, target_name)
+            score = (1 - dist / max(len(tlo_norm), len(target_name))) * 100
+            if score > best_score:
+                best_score = score
+                best_idx = j
+        rows.append({
+            "tlo_facility": tlo_raw,
+            "tlo_facility_norm": tlo_norm,
+            "matched_fname": target_df["Fname"].iloc[best_idx],
+            "matched_fname_norm": target_df[target_norm_col].iloc[best_idx],
+            "district": target_df["Dist_norm"].iloc[best_idx],
+            "region": target_df["Region_norm"].iloc[best_idx],
+            "score": round(best_score, 2),
+        })
+    return pd.DataFrame(rows)
+
+
+match_df = match_facilities(tlo_facilities_norm, tlo_facilities, latlong, "Fname_norm")
+
+good_matches = match_df[match_df["score"] >= THRESHOLD].copy()
+poor_matches = match_df[match_df["score"] < THRESHOLD].copy()
+
+print(f"\nTotal TLO facilities: {len(match_df)}")
+print(f"Good matches (>= {THRESHOLD}): {len(good_matches)}")
+print(f"Poor matches (<  {THRESHOLD}): {len(poor_matches)}")
+
+# ────────
+dupe_targets = good_matches["matched_fname"].value_counts()
+ambiguous_targets = dupe_targets[dupe_targets > 1].index.tolist()
+if ambiguous_targets:
+    print(f"\n{len(ambiguous_targets)} matched_fname targets have multiple TLO "
+          f"facilities mapping to them - dropping these:")
+    for target in ambiguous_targets:
+        collided = good_matches[good_matches["matched_fname"] == target]["tlo_facility"].tolist()
+        print(f"  '{target}' <- {collided}")
+
+good_matches_clean = good_matches[~good_matches["matched_fname"].isin(ambiguous_targets)].copy()
+print(f"\n {len(good_matches_clean)}")
+
+# ── Save ──────────────────────────────────────────────────────────────────
+OUT_DIR = "/rds/general/user/sr325/home/dissertation/tlo_projections/"
+good_matches_clean.to_csv(OUT_DIR + "tlo_facility_district_matches.csv", index=False)
+poor_matches.to_csv(OUT_DIR + "tlo_facility_district_poor_matches.csv", index=False)
+
+```
+
+## 5_district_EPI_deficit
+
+5_apply_district_deficit.py
+
+Join epi_hsi_counts_by_facility_month_long.csv (facility-level TLO EPI counts) with tlo_facility_district_matches.csv (facility -\> district) on facility name, then sum to district-month EPI totals.
+
+Apply district_month_weighted_deficit_2025_2070.csv
+
+```{python}
+
+import pandas as pd
+
+TLO_COUNTS_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/epi_hsi_counts_by_facility_month_long.csv"
+TLO_MATCHES_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_facility_district_matches.csv"
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/deficit/district_month_weighted_deficit_2025_2040.csv"
+OUT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_deficit_matched_district_month.csv"
+
+tlo_counts = pd.read_csv(TLO_COUNTS_PATH)
+tlo_counts = tlo_counts.rename(columns={"scenario": "draw"})  # TLO draw, not climate scenario
+
+matches = pd.read_csv(TLO_MATCHES_PATH)
+
+print("TLO counts rows:", len(tlo_counts))
+print("distinct facilities in TLO counts:", tlo_counts["facility"].nunique())
+print("distinct facilities in matches:", matches["tlo_facility"].nunique())
+
+merged = tlo_counts.merge(
+    matches[["tlo_facility", "district", "region"]],
+    left_on="facility", right_on="tlo_facility", how="inner",
+)
+print(f"\nafter joining to district: {len(merged)} rows "
+      f"(started with {len(tlo_counts)})")
+unmatched_facilities = set(tlo_counts["facility"].unique()) - set(matches["tlo_facility"].unique())
+if unmatched_facilities:
+    print(f"WARNING: {len(unmatched_facilities)} TLO facilities had no district match "
+          f"and were dropped: {sorted(unmatched_facilities)}")
+
+tlo_district_month = (
+    merged.groupby(["district", "region", "year", "month", "draw", "stat"])["count"]
+    .sum()
+    .reset_index()
+    .rename(columns={"count": "tlo_epi_count"})
+)
+print(f"\nTLO district-month rows (before Mzimba aggregation): {len(tlo_district_month)}")
+
+tlo_district_month["district"] = tlo_district_month["district"].replace(
+    {"mzimba_north": "mzimba", "mzimba_south": "mzimba"}
+)
+tlo_district_month = (
+    tlo_district_month.groupby(["district", "region", "year", "month", "draw", "stat"])["tlo_epi_count"]
+    .sum()
+    .reset_index()
+)
+print(f"{len(tlo_district_month)}")
+print(f" {tlo_district_month['district'].nunique()}  "
+
+# ── ──
+deficit = pd.read_csv(DEFICIT_PATH)
+deficit = deficit.rename(columns={"month_no": "month", "scenario": "climate_scenario"})
+
+print(f"\ndeficit file rows: {len(deficit)}")
+print("deficit year range:", deficit["year"].min(), "-", deficit["year"].max())
+print("TLO year range:", tlo_district_month["year"].min(), "-", tlo_district_month["year"].max())
+
+final = tlo_district_month.merge(
+    deficit[["climate_scenario", "region", "district", "year", "month", "weighted_mean_deficit_epi"]],
+    on=["district", "year", "month"],
+    how="inner",
+    suffixes=("_tlo", "_deficit"),
+)
+
+print(f"\n{len(final)}")
+final.to_csv(OUT_PATH, index=False)
+print(f"\nsaved: {OUT_PATH}")
+print(final.head(10).to_string())
+```
+
+## 6_percentage_deficit
+
+preprocessing from 6_district_shapefile_crosswalk.py
+
+edits tlo_deficit_matched_district_month.csv
+
+```{python}
+SPELLING_FIXES = {
+    "blanytyre": "Blantyre",
+    "nkhatabay": "Nkhata Bay",
+}
+CITY_DUPLICATES = {
+    "Blantyre": "Blantyre City",
+    "Lilongwe": "Lilongwe City",
+}
+
+
+def to_shapefile_name(your_district_label):
+    if your_district_label in SPELLING_FIXES:
+        return SPELLING_FIXES[your_district_label]
+    return your_district_label.replace("_", " ").title()
+
+
+def build_plotting_series(your_series_indexed_by_district):
+    renamed = your_series_indexed_by_district.copy()
+    renamed.index = [to_shapefile_name(d) for d in renamed.index]
+
+    for main_district, city_name in CITY_DUPLICATES.items():
+        if main_district in renamed.index:
+            renamed[city_name] = renamed[main_district]
+    return renamed
+
+
+if __name__ == "__main__":
+    import geopandas as gpd
+    import pandas as pd
+
+    MAPPING_DIR = "/rds/general/user/sr325/home/dissertation/mapping/"
+    malawi_admin2 = gpd.read_file(MAPPING_DIR + "ResourceFile_mwi_admbnda_adm2_nso_20181016.shp")
+
+    final = pd.read_csv(
+        "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_deficit_matched_district_month.csv )"
+    dummy_series = final.groupby("district")["weighted_mean_deficit_epi"].mean()
+    plotting_series = build_plotting_series(dummy_series)
+
+    shapefile_names = set(malawi_admin2["ADM2_EN"].unique())
+    mapped_names = set(plotting_series.index)
+
+    print("shapefile polygons with NO value after crosswalk (will render blank):")
+    print(sorted(shapefile_names - mapped_names))
+
+    print("\nmapped names with NO matching shapefile polygon (would be silently dropped):")
+    print(sorted(mapped_names - shapefile_names))
+```
+
+## 7_mapping
+
+from 7_mapping_2
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/dissertation/tlo_projections")
+
+import geopandas as gpd
+import matplotlib.pyplot as plt
+from matplotlib import colors as mcolors
+import pandas as pd
+
+from district_shapefile_crosswalk import build_plotting_series
+
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/ssp245_all_predictions_deficit.csv"
+DHIS2_3_PATH = "/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_3.csv"
+MAPPING_DIR = "/rds/general/user/sr325/home/dissertation/mapping/"
+LAKE_PATH   = "/rds/general/user/sr325/home/dissertation/mapping/lake/ne_50m_lakes.shp"
+OUTDIR = "/rds/general/user/sr325/home/dissertation/tlo_projections/"
+
+MODEL_TYPES = ["lowest", "mean", "highest"]
+GLOBAL_MIN, GLOBAL_MAX = 0, 11  
+
+DISTRICT_AGGREGATION = {"mzimba_north": "mzimba", "mzimba_south": "mzimba"}
+
+
+def normalise_categorical(s):
+    return s.astype(str).str.lower().str.strip().str.replace(r"\s+", "_", regex=True)
+
+
+# ──────────────────────────────────────────
+dhis2_3 = pd.read_csv(DHIS2_3_PATH)
+facility_district = dhis2_3[["Fname_norm", "Dist"]].drop_duplicates(subset="Fname_norm").copy()
+facility_district = facility_district.rename(columns={"Fname_norm": "fname_norm"})
+facility_district["district"] = normalise_categorical(facility_district["Dist"])
+facility_district["district"] = facility_district["district"].replace(DISTRICT_AGGREGATION)
+facility_district = facility_district[["fname_norm", "district"]]
+
+# ─────────────────────────────────────────────────
+deficit = pd.read_csv(DEFICIT_PATH)
+deficit = deficit.merge(facility_district, left_on="matched_fname", right_on="fname_norm", how="inner")
+deficit = deficit[(deficit["year"] >= 2025) & (deficit["year"] <= 2040)]
+print("facility-month rows after district join and 2025-2040 filter:", len(deficit))
+
+# ───────────────────────────────────────────────────────────────
+malawi_admin2 = gpd.read_file(MAPPING_DIR + "ResourceFile_mwi_admbnda_adm2_nso_20181016.shp")
+
+# ───────
+lake = gpd.read_file(LAKE_PATH)
+minx, miny, maxx, maxy = malawi_admin2.total_bounds
+lake = lake.cx[minx:maxx, miny:maxy]
+
+# ───────────────────
+district_pct_by_model = {}
+for model_type in MODEL_TYPES:
+    d = deficit[(deficit["scenario"] == model_type) & (deficit["deficit_epi"] > 0)]
+    d_sum = d.groupby("district")[["deficit_epi", "pred_epi_M0"]].sum()
+    pct = d_sum["deficit_epi"] / d_sum["pred_epi_M0"] * 100
+    district_pct_by_model[model_type] = pct
+    print(f"\n{model_type}: districts={len(pct)}, mean={pct.mean():.2f}%, sd={pct.std():.2f}%")
+
+# ───────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+for j, model_type in enumerate(MODEL_TYPES):
+    ax = axes[j]
+    plotting_series = build_plotting_series(district_pct_by_model[model_type])
+    malawi_admin2["Percentage_Difference"] = malawi_admin2["ADM2_EN"].map(plotting_series)
+
+    malawi_admin2.dropna(subset=["Percentage_Difference"]).plot(
+        ax=ax,
+        column="Percentage_Difference",
+        cmap="Blues",
+        edgecolor="black",
+        alpha=1,
+        legend=False,
+        vmin=GLOBAL_MIN,
+        vmax=GLOBAL_MAX,
+    )
+    lake.plot(ax=ax, color="none", facecolor="none", edgecolor="#999999", linewidth=0.5, hatch="xxx", zorder=2)
+    lake.plot(ax=ax, color="none", facecolor="none", edgecolor="black", linewidth=1, zorder=3)
+
+    mean_diff = malawi_admin2["Percentage_Difference"].mean()
+    std_diff = malawi_admin2["Percentage_Difference"].std()
+    ax.text(
+        0.01, 0.1, f"Mean: {mean_diff:.2f}%\nSD: {std_diff:.2f}%",
+        transform=ax.transAxes, fontsize=10, verticalalignment="top",
+    )
+    ax.set_title(f"ssp245: {model_type}", fontsize=14)
+    ax.set_xlabel("Longitude", fontsize=10)
+    if j == 0:
+        ax.set_ylabel("Latitude", fontsize=10)
+
+sm = plt.cm.ScalarMappable(cmap="Blues", norm=mcolors.Normalize(vmin=GLOBAL_MIN, vmax=GLOBAL_MAX))
+sm.set_array([])
+fig.colorbar(sm, ax=axes, orientation="vertical", shrink=0.8, label="Potential Disruptions (%)")
+
+out_png = OUTDIR + "epi_percentage_difference_maps_ssp245_2025_2040.png"
+plt.savefig(out_png, dpi=600, bbox_inches="tight")
+print("\nsaved:", out_png)
+```
+
+## 8_attributable_visits
+
+produces epi_visits_attributable_to_precip.csv
+
+```{python}
+import numpy as np
+import pandas as pd
+
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/ssp245_all_predictions_deficit.csv"
+WEIGHTS_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/deficit/facility_district_weights.csv"
+TLO_DEFICIT_MATCHED_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_deficit_matched_district_month.csv"
+OUT_PCT_DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/deficit/district_month_weighted_pct_deficit_2025_2040.csv"
+OUT_FINAL_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_epi_attributable_to_precip.csv"
+
+# ──────────────────────────────
+deficit = pd.read_csv(DEFICIT_PATH)
+print("facility-level deficit rows:", len(deficit))
+
+deficit["pct_deficit"] = deficit["deficit_epi"] / deficit["pred_epi_M0"]
+print("pct_deficit summary:\n", deficit["pct_deficit"].describe())
+
+# ────────────
+weights = pd.read_csv(WEIGHTS_PATH)
+print("\nfacility weights rows:", len(weights))
+
+deficit_w = deficit.merge(
+    weights[["matched_fname", "district", "region", "weight"]],
+    on="matched_fname", how="inner",
+)
+print(f"after joining weights: {len(deficit_w)} rows "
+      f"(dropped {len(deficit) - len(deficit_w)} without a weight/district match)")
+
+n_before_filter = len(deficit_w)
+deficit_w = deficit_w[deficit_w["deficit_epi"] > 0].copy()
+print(f"\nfiltered to deficit_epi > 0: {len(deficit_w)} rows "
+      f"(dropped {n_before_filter - len(deficit_w)} non-positive rows)")
+
+def weighted_mean_pct(g):
+    return np.average(g["pct_deficit"], weights=g["weight"])
+
+district_month_pct = (
+    deficit_w.groupby(["scenario", "region", "district", "year", "month_no"])
+    .apply(weighted_mean_pct, include_groups=False)
+    .rename("weighted_mean_pct_deficit")
+    .reset_index()
+)
+print(f"\ndistrict-month-scenario rows (positive-deficit months only): {len(district_month_pct)}")
+district_month_pct.to_csv(OUT_PCT_DEFICIT_PATH, index=False)
+print(f"saved: {OUT_PCT_DEFICIT_PATH}")
+
+# ───
+district_month_pct = district_month_pct.rename(
+    columns={"scenario": "climate_scenario", "month_no": "month"}
+)
+
+tlo = pd.read_csv(TLO_DEFICIT_MATCHED_PATH)
+
+tlo_with_pct = tlo.merge(
+    district_month_pct[["climate_scenario", "district", "year", "month", "weighted_mean_pct_deficit"]],
+    on=["climate_scenario", "district", "year", "month"],
+    how="left",
+)
+
+n_missing_pct = tlo_with_pct["weighted_mean_pct_deficit"].isna().sum()
+print(f"\n{n_missing_pct} out of {len(tlo_with_pct)}")
+
+tlo_with_pct["epi_visits_attributable_to_precip"] = (
+    tlo_with_pct["tlo_epi_count"] * tlo_with_pct["weighted_mean_pct_deficit"]
+)
+
+tlo_with_pct.to_csv(OUT_FINAL_PATH, index=False)
+print(f"\nsaved: {OUT_FINAL_PATH}")
+print(f"shape: {tlo_with_pct.shape}")
+print(tlo_with_pct.head(10).to_string())
+
+
+```
+
+## 9_table
+
+plotting in a table the attributed visits making epi_disruption_table_ssp245.csv
+
+from 9_table_distriuption.py
+
+```{python}
+
+import pandas as pd
+
+DATA_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/tlo_epi_attributable_to_precip.csv"
+OUT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/epi_disruption_table_ssp245.csv"
+
+df = pd.read_csv(DATA_PATH)
+df = df[df["stat"] == "central"].copy()
+
+# ────
+disruption = (
+    df.groupby(["draw", "climate_scenario"])["epi_visits_attributable_to_precip"]
+    .sum()
+    .abs()
+    .rename("disrupted_visits")
+    .reset_index()
+)
+
+# ──────────────────────────────────────
+totals = (
+    df.drop_duplicates(subset=["district", "year", "month", "draw"])
+    .groupby("draw")["tlo_epi_count"]
+    .sum()
+    .rename("total_predicted_epi_visits")
+    .reset_index()
+)
+
+table = disruption.merge(totals, on="draw", how="left")
+table["pct_disrupted"] = table["disrupted_visits"] / table["total_predicted_epi_visits"] * 100
+
+table = table.sort_values(["draw", "climate_scenario"])
+table["display"] = table.apply(
+    lambda r: f"{r['disrupted_visits']:,.0f} ({r['pct_disrupted']:.2f})", axis=1
+)
+
+print(table[["draw", "climate_scenario", "disrupted_visits", "pct_disrupted", "display"]].to_string(index=False))
+
+table.to_csv(OUT_PATH, index=False)
+print(f"\nsaved: {OUT_PATH}")
+
+```

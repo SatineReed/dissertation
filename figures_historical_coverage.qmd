@@ -1,0 +1,969 @@
+---
+title: "figures-KEEP"
+format: html
+editor: visual
+---
+
+tables and figures
+
+set up
+
+```{r}
+setwd("/rds/general/user/sr325/home/dissertation")
+rm(list=ls())
+
+
+library(reticulate)
+py_config()
+```
+
+## regression
+
+```{python}
+import pandas as pd
+
+OUTDIR = "/rds/general/user/sr325/home/dissertation/regression_2/"
+
+
+def format_numeric(x, decimals=4):
+    """Round a numeric value to `decimals` places, keeping normal formatting."""
+    if pd.isna(x):
+        return x
+    x = pd.to_numeric(x, errors="coerce")
+    if pd.isna(x):
+        return x
+    return f"{x:.{decimals}f}"
+
+
+def format_pvalue(x, decimals=4):
+    """Round a p-value; anything below the display threshold becomes '<0.0001'."""
+    if pd.isna(x):
+        return x
+    x = pd.to_numeric(x, errors="coerce")
+    if pd.isna(x):
+        return x
+    threshold = 10 ** (-decimals)
+    if x < threshold and x != 0:
+        return f"<{threshold:.{decimals}f}"
+    if x == 0:
+        return f"<{threshold:.{decimals}f}"   # underflowed/true-zero floats -> same treatment
+    return f"{x:.{decimals}f}"
+
+
+# ----------------------------------------------
+fit_summary = pd.read_csv(OUTDIR + "M0_M1_2_fit_summary.csv")
+
+for col in ["M0_2", "M1_2"]:
+    fit_summary[col] = fit_summary.apply(
+        lambda row: format_pvalue(row[col]) if row["metric"] == "p_value"
+        else format_numeric(row[col]),
+        axis=1
+    )
+
+fit_summary.to_csv(OUTDIR + "M0_M1_2_fit_summary_formatted.csv", index=False)
+
+
+# --------------------------------------
+combined = pd.read_csv(OUTDIR + "M0_M1_comparison.csv")
+
+combined["M0_coef"] = combined["M0_coef"].apply(lambda x: format_numeric(x))
+combined["M1_coef"] = combined["M1_coef"].apply(lambda x: format_numeric(x))
+
+
+combined["M0_p"] = combined["M0_p"].apply(lambda x: format_pvalue(x))
+combined["M1_p"] = combined["M1_p"].apply(lambda x: format_pvalue(x))
+
+combined["M0_p"] = combined["M0_p"].astype(str) + combined["M0_sig"].fillna("")
+combined["M1_p"] = combined["M1_p"].astype(str) + combined["M1_sig"].fillna("")
+
+
+combined.loc[combined["M0_coef"].isna(), "M0_p"] = ""
+combined.loc[combined["M1_coef"].isna(), "M1_p"] = ""
+
+combined = combined.drop(columns=["M0_sig", "M1_sig"])
+
+combined.to_csv(OUTDIR + "M0_M1_comparison_formatted.csv", index=False)
+
+print("Saved:")
+print(" -", OUTDIR + "M0_M1_2_fit_summary_formatted.csv")
+print(" -", OUTDIR + "M0_M1_comparison_formatted.csv")
+
+```
+
+## historical attributed change
+
+from distruption_diff.py makes fig1
+
+```{python}
+
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import pandas as pd
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/regression_2/regression_2_output/precip_attributable_per_row.csv"
+OUTDIR       = "/rds/general/user/sr325/home/dissertation/regression_2/figure/"
+# -------------------
+df = pd.read_csv(DEFICIT_PATH)
+monthly = (
+    df.groupby(["year", "month_no"])[["yhat_M0", "yhat_M1"]]
+    .sum()
+    .reset_index()
+)
+monthly["diff_M0_minus_M1"] = monthly["yhat_M0"] - monthly["yhat_M1"]
+monthly["date"] = pd.to_datetime(
+    monthly["year"].astype(str) + "-" + monthly["month_no"].astype(str) + "-01"
+)
+monthly = monthly.sort_values("date").reset_index(drop=True)
+print(monthly[["date", "diff_M0_minus_M1"]].describe())
+# ---------------------------------
+fig, ax = plt.subplots(figsize=(9, 5.5))
+pos = monthly[monthly["diff_M0_minus_M1"] >= 0]
+neg = monthly[monthly["diff_M0_minus_M1"] < 0]
+BLUE = "#2c6e91"
+RED  = "#8c2f2f"
+ax.vlines(pos["date"], 0, pos["diff_M0_minus_M1"], color=BLUE, lw=1.2)
+ax.scatter(pos["date"], pos["diff_M0_minus_M1"], color=BLUE, s=25, zorder=3,
+           label="Blue = net reduction in appointments")
+ax.vlines(neg["date"], 0, neg["diff_M0_minus_M1"], color=RED, lw=1.2)
+ax.scatter(neg["date"], neg["diff_M0_minus_M1"], color=RED, s=25, zorder=3,
+           label="Red = net increase in appointments")
+ax.axhline(0, color="black", lw=0.8)
+
+
+covid_date = pd.Timestamp("2020-04-02")
+ax.axvline(covid_date, color="black", linestyle="--", lw=1, zorder=4)
+
+
+buffer = pd.Timedelta(days=25)
+ax.set_xlim(monthly["date"].min() - buffer, monthly["date"].max() + buffer)
+
+ymax = monthly["diff_M0_minus_M1"].max()
+ymin = monthly["diff_M0_minus_M1"].min()
+ax.set_ylim(ymin * 1.05, ymax * 1.25)
+ax.set_ylabel("Difference in Predicted EPI Services\n(Without vs. With Precipitation)")
+ax.set_xlabel("Year-Month")
+ax.xaxis.set_major_locator(mdates.YearLocator())
+ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+ax.legend(loc="upper left", frameon=True, fontsize=9)
+fig.tight_layout()
+out_png = OUTDIR + "fig2_monthly_national_disruption_2017_2024.png"
+fig.savefig(out_png, dpi=300, bbox_inches="tight")
+print("saved:", out_png)
+# -------------
+monthly[["date", "year", "month_no", "yhat_M0", "yhat_M1", "diff_M0_minus_M1"]].to_csv(
+    OUTDIR + "monthly_national_disruption_2017_2024.csv", index=False
+)
+print("saved:", OUTDIR + "monthly_national_disruption_2017_2024.csv")
+```
+
+## made using prep_attrib_epi_fig_2.py in regression_2 folder (makes fig2)
+
+output in regression_2/figure use in results:
+
+```{python}
+
+import os
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/dissertation/regression_2")
+
+import geopandas as gpd
+import matplotlib.pyplot as plt
+from matplotlib import colors as mcolors
+import pandas as pd
+
+from district_shapefile_crosswalk import build_plotting_series
+
+# -----------------------------------------------------------
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/regression_2/regression_2_output/precip_attributable_per_row.csv"
+DHIS2_3_PATH = "/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_3.csv"
+DF6_PATH     = "/rds/general/user/sr325/home/dissertation/regression_2/final_merged_dhis2_6.csv"
+MAPPING_DIR  = "/rds/general/user/sr325/home/dissertation/mapping/"
+LAKE_PATH    = "/rds/general/user/sr325/home/dissertation/mapping/lake/ne_50m_lakes.shp"
+OUTDIR       = "/rds/general/user/sr325/home/dissertation/regression_2/figure/"
+os.makedirs(OUTDIR, exist_ok=True)
+
+DISTRICT_AGGREGATION = {"mzimba_north": "mzimba", "mzimba_south": "mzimba"}
+
+
+def normalise_categorical(s):
+    return s.astype(str).str.lower().str.strip().str.replace(r"\s+", "_", regex=True)
+
+
+# ─────────────────────────
+dhis2_3 = pd.read_csv(DHIS2_3_PATH)
+facility_district = dhis2_3[["Fname_norm", "Dist"]].drop_duplicates(subset="Fname_norm").copy()
+facility_district = facility_district.rename(columns={"Fname_norm": "fname_norm"})
+facility_district["district"] = normalise_categorical(facility_district["Dist"])
+facility_district["district"] = facility_district["district"].replace(DISTRICT_AGGREGATION)
+facility_district = facility_district[["fname_norm", "district"]]
+
+# ────────────────────────────────────────────────────────────
+malawi_admin2 = gpd.read_file(MAPPING_DIR + "ResourceFile_mwi_admbnda_adm2_nso_20181016.shp")
+
+# ───────
+lake = gpd.read_file(LAKE_PATH)
+
+minx, miny, maxx, maxy = malawi_admin2.total_bounds
+lake = lake.cx[minx:maxx, miny:maxy]
+
+
+# =========================================================================
+
+deficit = pd.read_csv(DEFICIT_PATH)
+print("facility-month rows:", len(deficit))
+print("sample district values:", deficit["district"].unique()[:5])
+
+
+deficit["district"] = deficit["district"].str.replace("^dist_", "", regex=True)
+deficit["district"] = deficit["district"].replace(DISTRICT_AGGREGATION)
+
+deficit["attributable_m0_m1"] = deficit["yhat_M0"] - deficit["yhat_M1"]
+
+
+d = deficit[deficit["attributable_m0_m1"] > 0]
+d_sum = d.groupby("district")[["attributable_m0_m1", "yhat_M0"]].sum()
+district_pct = d_sum["attributable_m0_m1"] / d_sum["yhat_M0"] * 100
+print(f"\ndistricts={len(district_pct)}, mean={district_pct.mean():.2f}%, "
+      f"sd={district_pct.std():.2f}%")
+
+# --
+national_cumulative_disrupted = d["attributable_m0_m1"].sum()
+national_cumulative_baseline = d["yhat_M0"].sum()
+national_cumulative_pct = national_cumulative_disrupted / national_cumulative_baseline * 100
+
+print(f"\nnational cumulative disruption, 2017-2024: "
+      f"{national_cumulative_disrupted:.0f} disrupted / {national_cumulative_baseline:.0f} baseline "
+      f"({national_cumulative_pct:.2f}%)")
+
+plotting_pct = build_plotting_series(district_pct)
+malawi_admin2["Percentage_Disrupted"] = malawi_admin2["ADM2_EN"].map(plotting_pct)
+
+
+# =========================================================================
+
+df6 = pd.read_csv(DF6_PATH)
+df6 = df6[(df6["year"] >= 2017) & (df6["year"] <= 2024)]
+df6 = df6.merge(facility_district, on="fname_norm", how="inner")
+
+precip_by_district = df6.groupby("district")[["monthly_precip", "max5_precip"]].mean()
+plotting_total = build_plotting_series(precip_by_district["monthly_precip"])
+plotting_max5  = build_plotting_series(precip_by_district["max5_precip"])
+malawi_admin2["Mean_Monthly_Precip"] = malawi_admin2["ADM2_EN"].map(plotting_total)
+malawi_admin2["Mean_Max5_Precip"]    = malawi_admin2["ADM2_EN"].map(plotting_max5)
+
+
+# =========================================================================
+
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+malawi_admin2.dropna(subset=["Mean_Monthly_Precip"]).plot(
+    ax=axes[0], column="Mean_Monthly_Precip", cmap="Oranges",
+    edgecolor="black", legend=True, legend_kwds={"label": "Mean Monthly Precipitation (mm)"},
+)
+lake.plot(ax=axes[0], color="none", facecolor="none", edgecolor="#999999", linewidth=0.5, hatch="xxx", zorder=2)
+lake.plot(ax=axes[0], color="none", facecolor="none", edgecolor="black", linewidth=1, zorder=3)
+axes[0].set_title("(A1) Mean monthly total precipitation, 2017-2024")
+
+mean_precip = precip_by_district["monthly_precip"].mean()
+std_precip = precip_by_district["monthly_precip"].std()
+axes[0].text(
+    0.01, 0.1, f"Mean: {mean_precip:.2f} mm\nSD: {std_precip:.2f} mm",
+    transform=axes[0].transAxes, fontsize=10, verticalalignment="top",
+)
+
+malawi_admin2.dropna(subset=["Mean_Max5_Precip"]).plot(
+    ax=axes[1], column="Mean_Max5_Precip", cmap="Oranges",
+    edgecolor="black", legend=True, legend_kwds={"label": "Mean Max-5-Day Precipitation (mm)"},
+)
+lake.plot(ax=axes[1], color="none", facecolor="none", edgecolor="#999999", linewidth=0.5, hatch="xxx", zorder=2)
+lake.plot(ax=axes[1], color="none", facecolor="none", edgecolor="black", linewidth=1, zorder=3)
+axes[1].set_title("(A2) Mean monthly max-5-day precipitation, 2017-2024")
+
+mean_max5 = precip_by_district["max5_precip"].mean()
+std_max5 = precip_by_district["max5_precip"].std()
+axes[1].text(
+    0.01, 0.1, f"Mean: {mean_max5:.2f} mm\nSD: {std_max5:.2f} mm",
+    transform=axes[1].transAxes, fontsize=10, verticalalignment="top",
+)
+
+malawi_admin2.dropna(subset=["Percentage_Disrupted"]).plot(
+    ax=axes[2], column="Percentage_Disrupted", cmap="Blues",
+    edgecolor="black", legend=True, legend_kwds={"label": "Potential Disruptions (%)"},
+)
+lake.plot(ax=axes[2], color="none", facecolor="none", edgecolor="#999999", linewidth=0.5, hatch="xxx", zorder=2)
+lake.plot(ax=axes[2], color="none", facecolor="none", edgecolor="black", linewidth=1, zorder=3)
+axes[2].set_title("(B) % of EPI visits disrupted by precipitation, 2017-2024")
+
+axes[2].text(
+    0.01, 0.1, f"Mean: {district_pct.mean():.2f}%\nSD: {district_pct.std():.2f}%",
+    transform=axes[2].transAxes, fontsize=10, verticalalignment="top",
+)
+
+for ax in axes:
+    ax.set_xlabel("Longitude")
+axes[0].set_ylabel("Latitude")
+
+out_png = OUTDIR + "fig1_precip_and_disruption_2017_2024.png"
+plt.savefig(out_png, dpi=600, bbox_inches="tight")
+print("\nsaved:", out_png)
+
+
+# =========================================================================
+
+
+# --
+disruption_out = (
+    district_pct.rename("pct_disrupted")
+    .reset_index()
+    .merge(
+        d_sum.reset_index().rename(
+            columns={"attributable_m0_m1": "sum_attributable_m0_m1", "yhat_M0": "sum_yhat_M0"}
+        ),
+        on="district", how="left",
+    )
+    .sort_values("pct_disrupted", ascending=False)
+)
+disruption_out.to_csv(OUTDIR + "district_pct_disrupted_2017_2024.csv", index=False)
+print("saved:", OUTDIR + "district_pct_disrupted_2017_2024.csv")
+
+# --------------------------
+precip_out = precip_by_district.rename(
+    columns={"monthly_precip": "mean_monthly_precip_mm", "max5_precip": "mean_max5_precip_mm"}
+).reset_index().sort_values("mean_monthly_precip_mm", ascending=False)
+precip_out.to_csv(OUTDIR + "district_mean_precip_2017_2024.csv", index=False)
+print("saved:", OUTDIR + "district_mean_precip_2017_2024.csv")
+
+# ------
+combined_out = precip_out.merge(disruption_out, on="district", how="outer")
+combined_out.to_csv(OUTDIR + "district_precip_and_disruption_2017_2024.csv", index=False)
+print("saved:", OUTDIR + "district_precip_and_disruption_2017_2024.csv")
+
+# ----------------------
+national_summary = pd.DataFrame({
+    "metric": [
+        "mean_pct_disrupted", "sd_pct_disrupted",
+        "min_pct_disrupted", "max_pct_disrupted",
+        "district_min_pct_disrupted", "district_max_pct_disrupted",
+        "mean_monthly_precip_mm", "sd_monthly_precip_mm",
+        "mean_max5_precip_mm", "sd_max5_precip_mm",
+        "n_districts", "n_facilities",
+        "national_cumulative_disrupted_visits", "national_cumulative_baseline_visits",
+        "national_cumulative_pct_disrupted",
+    ],
+    "value": [
+        district_pct.mean(), district_pct.std(),
+        district_pct.min(), district_pct.max(),
+        district_pct.idxmin(), district_pct.idxmax(),
+        precip_by_district["monthly_precip"].mean(), precip_by_district["monthly_precip"].std(),
+        precip_by_district["max5_precip"].mean(), precip_by_district["max5_precip"].std(),
+        district_pct.shape[0], df6["fname_norm"].nunique(),
+        national_cumulative_disrupted, national_cumulative_baseline,
+        national_cumulative_pct,
+    ],
+})
+national_summary.to_csv(OUTDIR + "fig1_national_summary_2017_2024.csv", index=False)
+print("saved:", OUTDIR + "fig1_national_summary_2017_2024.csv")
+```
+
+TLO for coverge
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+from pathlib import Path
+from tlo.analysis.utils import load_pickled_dataframes
+
+RESULTS_PATH = Path(
+    '/rds/general/user/sr325/home/dissertation/tlo_projections/'
+    'epi_status_quo_vs_perfect_world-2026-06-11T151326Z'
+)
+
+draw = 0
+run = 0
+
+logs = load_pickled_dataframes(RESULTS_PATH, draw=draw, run=run)
+
+print("=== All modules with logged output ===")
+for module_name in logs.keys():
+    print(module_name)
+
+print("\n\n=== tlo.methods.epi - full detail ===")
+epi_logs = logs.get('tlo.methods.epi', {})
+if not epi_logs:
+    print("No 'tlo.methods.epi' module found in logs.")
+else:
+    for key, df in epi_logs.items():
+        print(f"\n--- key='{key}' ---")
+        print("shape:", df.shape)
+        print("columns:", list(df.columns))
+        print(df.head(3))
+
+print("\n\n=== tlo.methods.demography - full detail ===")
+demog_logs = logs.get('tlo.methods.demography', {})
+for key, df in demog_logs.items():
+    print(f"\n--- key='{key}' ---")
+    print("shape:", df.shape)
+    print("columns:", list(df.columns))
+    print(df.head(3))
+
+
+print("\n\n=== Keyword search across all modules (coverage/immun/age) ===")
+KEYWORDS = ['coverage', 'immun', 'fully', 'proportion', 'age_range', 'age_years']
+for module_name, keys in logs.items():
+    for key, df in keys.items():
+        hay = (module_name + ' ' + key + ' ' + ' '.join(df.columns.astype(str))).lower()
+        if any(kw in hay for kw in KEYWORDS):
+            print(f"{module_name} :: {key}  columns={list(df.columns)}")
+
+```
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+from pathlib import Path
+from tlo.analysis.utils import load_pickled_dataframes
+
+RESULTS_PATH = Path(
+    '/rds/general/user/sr325/home/dissertation/tlo_projections/'
+    'epi_status_quo_vs_perfect_world-2026-06-11T151326Z'
+)
+
+logs = load_pickled_dataframes(RESULTS_PATH, draw=0, run=0)
+cov = logs['tlo.methods.epi']['ep_vaccine_coverage']
+
+print("=== Pentavalent trio: DTP3 vs Hib3 vs Hep3 ===")
+trio = cov[['date', 'epDtp3Coverage', 'epHib3Coverage', 'epHep3Coverage']]
+print(trio.to_string())
+trio_diffs = trio[['epDtp3Coverage', 'epHib3Coverage', 'epHep3Coverage']]
+print("\nmax pairwise difference per row:")
+print((trio_diffs.max(axis=1) - trio_diffs.min(axis=1)).describe())
+
+print("\n\n=== Measles/Rubella: Measles1 vs Measles2 vs Rubella ===")
+mr = cov[['date', 'epMeaslesCoverage', 'epMeasles2Coverage', 'epRubellaCoverage']]
+print(mr.to_string())
+print("\nMeasles2 vs Rubella difference (these MIGHT differ meaningfully, "
+      "since rubella is only conditionally given alongside measles):")
+print((cov['epMeasles2Coverage'] - cov['epRubellaCoverage']).describe())
+```
+
+**precipitaiton projection monthly**
+
+from sensitivity_plot_2
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+import re
+import pandas as pd
+import jellyfish
+from collections import Counter
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+DF6_PATH = "/rds/general/user/sr325/home/dissertation/regression_2/final_merged_dhis2_6.csv"
+TLO_DIR  = "/rds/general/user/sr325/home/dissertation/tlo_model/"
+OUTDIR   = TLO_DIR + "predictions/"
+THRESHOLD = 99
+ROLLING_WINDOW = 12  
+
+SCEN_FILES = {
+    "lowest": (
+        "ResourceFile_Precipitation_Disruptions_ssp245_lowest_monthly_prediction_weather_by_facility.csv",
+        "ResourceFile_Precipitation_Disruptions_ssp245_lowest_window_prediction_weather_by_facility.csv",
+    ),
+    "mean": (
+        "ResourceFile_Precipitation_Disruptions_ssp245_mean_monthly_prediction_weather_by_facility.csv",
+        "ResourceFile_Precipitation_Disruptions_ssp245_mean_window_prediction_weather_by_facility.csv",
+    ),
+    "highest": (
+        "ResourceFile_Precipitation_Disruptions_ssp245_highest_monthly_prediction_weather_by_facility.csv",
+        "ResourceFile_Precipitation_Disruptions_ssp245_highest_window_prediction_weather_by_facility.csv",
+    ),
+}
+COLOURS = {"lowest": "#378ADD", "mean": "#444444", "highest": "#D1495B"}
+
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"&", " and ", name)
+    name = re.sub(r"\bst\b\.?", "saint", name)
+    name = re.sub(r"\bprivate\b", "pvt", name)
+    name = re.sub(r"\(com\)\s*$", "", name)
+    name = re.sub(r"[^\w\s]", "", name)
+    name = re.sub(r"\s+", "_", name)
+    return name.strip("_")
+
+def load_long(filename, value_name):
+    df = pd.read_csv(TLO_DIR + filename)
+    df = df.rename(columns={df.columns[0]: "period"})
+    df.columns = ["period"] + [normalise_name_full(c) for c in df.columns[1:]]
+    df = df.loc[:, ~df.columns.duplicated()]
+    long = df.melt(id_vars="period", var_name="fname_norm", value_name=value_name)
+    long[["year", "month_no"]] = long["period"].str.split("-", expand=True).astype(int)
+    return long
+
+# ----------------------------------------------
+df6 = pd.read_csv(DF6_PATH)
+model_facilities = df6["fname_norm"].unique().tolist()
+
+def accepted_proj_names(proj_facilities):
+    matches = []
+    for proj in proj_facilities:
+        best, best_s = None, -1
+        for fname in model_facilities:
+            dist = jellyfish.damerau_levenshtein_distance(proj, fname)
+            score = (1 - dist / max(len(proj), len(fname))) * 100
+            if score > best_s:
+                best_s, best = score, fname
+        matches.append({"proj_name": proj, "matched_fname": best, "score": best_s})
+    md = pd.DataFrame(matches)
+    good = md[md["score"] >= THRESHOLD].copy()
+    dup = good["matched_fname"].value_counts()
+    good = good[~good["matched_fname"].isin(dup[dup > 1].index)]
+    return set(good["proj_name"])
+
+# --------------------------
+records = []
+for scen, (mfile, wfile) in SCEN_FILES.items():
+    m = load_long(mfile, "monthly_precip")
+    w = load_long(wfile, "max5_precip")
+    merged = m.merge(w[["period", "fname_norm", "max5_precip"]],
+                     on=["period", "fname_norm"], how="inner")
+    keep = accepted_proj_names(sorted(merged["fname_norm"].unique()))
+    merged = merged[merged["fname_norm"].isin(keep)]
+    merged["scenario"] = scen
+    print(f"{scen}: matched facilities kept = {merged['fname_norm'].nunique()}")  # expect 455
+    records.append(merged)
+
+precip = pd.concat(records, ignore_index=True)
+precip = precip[(precip["year"] >= 2025) & (precip["year"] <= 2040)]
+
+# --------
+monthly = (
+    precip.groupby(["scenario", "year", "month_no"])
+          .agg(mean_monthly = ("monthly_precip", "mean"),
+               mean_max5    = ("max5_precip",    "mean"))
+          .reset_index()
+)
+monthly["date"] = pd.to_datetime(
+    monthly["year"].astype(str) + "-" + monthly["month_no"].astype(str) + "-01"
+)
+monthly = monthly.sort_values(["scenario", "date"]).reset_index(drop=True)
+
+# --------------------------------
+monthly["roll_monthly"] = (
+    monthly.groupby("scenario")["mean_monthly"]
+           .transform(lambda s: s.rolling(ROLLING_WINDOW, center=True, min_periods=6).mean())
+)
+monthly["roll_max5"] = (
+    monthly.groupby("scenario")["mean_max5"]
+           .transform(lambda s: s.rolling(ROLLING_WINDOW, center=True, min_periods=6).mean())
+)
+
+monthly.to_csv(OUTDIR + "ssp245_precip_inputs_matched_monthly_2025_2040.csv", index=False)
+
+# -------
+hist = df6[(df6["year"] >= 2017) & (df6["year"] <= 2024)]
+hist_clim = (
+    hist.groupby("month_no")
+        .agg(hist_monthly=("monthly_precip", "mean"),
+             hist_max5=("max5_precip", "mean"))
+        .reset_index()
+)
+hist_tiled = monthly[["date", "year", "month_no"]].drop_duplicates().merge(
+    hist_clim, on="month_no", how="left"
+).sort_values("date")
+
+# -------
+fig, axes = plt.subplots(4, 1, figsize=(15, 16), sharex=True,
+                          gridspec_kw={"height_ratios": [2, 1, 2, 1]})
+
+for scen in ["lowest", "mean", "highest"]:
+    s = monthly[monthly["scenario"] == scen]
+    axes[0].plot(s["date"], s["mean_monthly"],
+                 color=COLOURS[scen], lw=1.0, marker="o", ms=2, alpha=0.7, label=scen)
+axes[0].plot(hist_tiled["date"], hist_tiled["hist_monthly"],
+             color="black", lw=1.2, ls="--", alpha=0.6, label="2017-2024 monthly climatology")
+axes[0].set_title("Mean monthly precipitation")
+axes[0].set_ylabel("Precipitation (mm)")
+axes[0].grid(True, alpha=0.3)
+axes[0].legend(title="SSP245 scenario", ncol=4)
+
+for scen in ["lowest", "mean", "highest"]:
+    s = monthly[monthly["scenario"] == scen]
+    axes[1].plot(s["date"], s["roll_monthly"], color=COLOURS[scen], lw=1.8)
+axes[1].axhline(hist["monthly_precip"].mean(), color="black", lw=1.0, ls="--", alpha=0.6,
+                 label="2017-2024 flat mean")
+axes[1].set_title("12-month mean monthly precipitation", fontsize=10)
+axes[1].set_ylabel("Precipitation (mm)")
+axes[1].grid(True, alpha=0.3)
+axes[1].legend(fontsize=8)
+
+for scen in ["lowest", "mean", "highest"]:
+    s = monthly[monthly["scenario"] == scen]
+    axes[2].plot(s["date"], s["mean_max5"],
+                 color=COLOURS[scen], lw=1.0, marker="o", ms=2, alpha=0.7, label=scen)
+axes[2].plot(hist_tiled["date"], hist_tiled["hist_max5"],
+             color="black", lw=1.2, ls="--", alpha=0.6, label="2017-2024 mean")
+axes[2].set_title("Mean maximum 5-day precipitation")
+axes[2].set_ylabel("Precipitation (mm)")
+axes[2].grid(True, alpha=0.3)
+
+for scen in ["lowest", "mean", "highest"]:
+    s = monthly[monthly["scenario"] == scen]
+    axes[3].plot(s["date"], s["roll_max5"], color=COLOURS[scen], lw=1.8)
+axes[3].axhline(hist["max5_precip"].mean(), color="black", lw=1.0, ls="--", alpha=0.6,
+                 label="2017-2024 flat mean")
+axes[3].set_title("12-month mean maximum 5-day precipitation", fontsize=10)
+axes[3].set_ylabel("Precipitation (mm)")
+axes[3].set_xlabel("Year")
+axes[3].grid(True, alpha=0.3)
+axes[3].legend(fontsize=8)
+
+fig.suptitle("Monthly precipitation (2025-2040): raw series with historical climatology, and 12-month rolling trend", y=0.995)
+fig.tight_layout()
+out_png = OUTDIR + "ssp245_precip_inputs_matched_monthly_2025_2040.png"
+fig.savefig(out_png, dpi=150, bbox_inches="tight")
+print("saved:", out_png)
+
+```
+
+## EPI disruption monthy
+
+sensitivity_plot_3.py
+
+```{python}
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+# ---------------------------------------------------------
+PRED_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/ssp245_all_predictions_deficit.csv"
+OUTDIR    = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/"
+
+COLOURS = {"lowest": "#378ADD", "mean": "#444444", "highest": "#D1495B"}
+
+# --------------------------------------------------
+combined = pd.read_csv(PRED_PATH)
+print("loaded:", PRED_PATH, "| shape:", combined.shape)
+
+combined = combined[(combined["year"] >= 2025) & (combined["year"] <= 2040)]
+
+n_before = len(combined)
+
+disrupted = combined[combined["deficit_epi"] > 0].copy()
+print(f"restricted to deficit_epi > 0: {len(disrupted)} rows "
+      f"(dropped {n_before - len(disrupted)} non-positive rows)")
+
+national_monthly = (
+    disrupted.groupby(["scenario", "year", "month_no"])
+             .agg(disrupted_visits=("deficit_epi", "sum"),
+                  baseline_visits=("pred_epi_M0", "sum"))
+             .reset_index()
+)
+
+national_monthly["disrupted_visits"] = national_monthly["disrupted_visits"].abs()
+national_monthly["pct_disrupted"] = (
+    national_monthly["disrupted_visits"] / national_monthly["baseline_visits"] * 100
+)
+national_monthly["date"] = pd.to_datetime(
+    national_monthly["year"].astype(str) + "-" + national_monthly["month_no"].astype(str) + "-01"
+)
+national_monthly = national_monthly.sort_values(["scenario", "date"]).reset_index(drop=True)
+
+out_csv = OUTDIR + "ssp245_national_monthly_disruption_2025_2040.csv"
+national_monthly.to_csv(out_csv, index=False)
+print("saved:", out_csv, "| shape:", national_monthly.shape)
+
+#
+fig, axes = plt.subplots(3, 1, figsize=(16, 10), sharex=True, sharey=True)
+
+for ax, scen in zip(axes, ["lowest", "mean", "highest"]):
+    s = national_monthly[national_monthly["scenario"] == scen]
+    ax.vlines(s["date"], 0, s["disrupted_visits"], color=COLOURS[scen], lw=1.0)
+    ax.scatter(s["date"], s["disrupted_visits"], color=COLOURS[scen], s=14, zorder=3)
+    ax.set_title(f"SSP245: {scen}", fontsize=11)
+    ax.set_ylabel("EPI Visits Disrupted\nby Precipitation")
+    ax.grid(True, alpha=0.3)
+
+axes[-1].set_xlabel("Year-Month")
+fig.suptitle("Projected precipitation-attributable disruption in EPI reporting, January 2025-December 2040\n"
+             "(facility-months with a net increase in predicted reporting excluded, matching Figure 2)", y=0.99)
+fig.tight_layout()
+
+out_png = OUTDIR + "ssp245_national_monthly_disruption_2025_2040.png"
+fig.savefig(out_png, dpi=150, bbox_inches="tight")
+print("saved:", out_png)
+
+# 
+pct_monthly = national_monthly[["scenario", "year", "month_no", "date", "pct_disrupted"]]
+out_pct_csv = OUTDIR + "ssp245_national_monthly_pct_disruption_2025_2040.csv"
+pct_monthly.to_csv(out_pct_csv, index=False)
+print("saved:", out_pct_csv, "| shape:", pct_monthly.shape)
+
+yearly_summary = (
+    national_monthly.groupby(["scenario", "year"])["pct_disrupted"]
+    .mean()
+    .reset_index()
+    .rename(columns={"pct_disrupted": "mean_pct_disrupted"})
+)
+out_yearly_csv = OUTDIR + "ssp245_national_yearly_pct_disruption_2025_2040.csv"
+yearly_summary.to_csv(out_yearly_csv, index=False)
+print("saved:", out_yearly_csv, "| shape:", yearly_summary.shape)
+
+headline = (
+    national_monthly.groupby("scenario")["pct_disrupted"]
+    .agg(mean="mean", sd="std", min="min", max="max")
+    .reset_index()
+)
+out_headline_csv = OUTDIR + "ssp245_pct_disruption_summary_2025_2040.csv"
+headline.to_csv(out_headline_csv, index=False)
+print("saved:", out_headline_csv)
+
+print("\n--- national monthly % disrupted, summary by scenario (2025-2040) ---")
+print(headline.to_string(index=False))
+
+print("\n--- month of peak disruption per scenario ---")
+peak_months = national_monthly.loc[
+    national_monthly.groupby("scenario")["pct_disrupted"].idxmax(),
+    ["scenario", "date", "pct_disrupted"]
+]
+print(peak_months.to_string(index=False))
+
+```
+
+## coverage
+
+coverage_1
+
+```{python}
+import sys
+sys.path.insert(0, "/rds/general/user/sr325/home/TLOmodel/src")
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+from tlo import Date
+from tlo.analysis.utils import compute_summary_statistics, extract_results
+
+# --------------------------------------------------------------------
+RESULTS_PATH = Path("/rds/general/user/sr325/home/dissertation/tlo_projections/epi_status_quo_vs_perfect_world-2026-06-11T151326Z")
+DEFICIT_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/predictions/ssp245_all_predictions_deficit.csv"
+WEIGHTS_PATH = "/rds/general/user/sr325/home/dissertation/tlo_model/deficit/facility_district_weights.csv"  # used only for the facility->district crosswalk here
+OUTDIR = "/rds/general/user/sr325/home/dissertation/tlo_projections/coverage/"
+
+DRAW_NAMES = ("Business As Usual", "Perfect World")
+VACCINE_COLS = [
+    "epBcgCoverage", "epOpv3Coverage", "epDtp3Coverage", "epPneumo3Coverage",
+    "epRota2Coverage", "epMeasles2Coverage", "epRubellaCoverage", "epHpvCoverage",
+]
+
+#
+def get_coverage_by_year(_df):
+    _df = _df.copy()
+    _df["year"] = pd.to_datetime(_df["date"]).dt.year
+    _df = _df.set_index("year")[VACCINE_COLS]
+    return _df.stack()  # MultiIndex: (year, vaccine)
+
+raw = extract_results(
+    RESULTS_PATH,
+    module="tlo.methods.epi",
+    key="ep_vaccine_coverage",
+    custom_generate_series=get_coverage_by_year,
+    do_scaling=False,  # coverage is already a %, not a count - do not rescale
+)
+
+ordered = {i: x for i, x in enumerate(DRAW_NAMES)}
+raw.columns = raw.columns.set_levels(
+    [ordered.get(c) for c in raw.columns.levels[0]], level=0
+)
+
+summary = compute_summary_statistics(
+    raw, central_measure="mean", width_of_range=0.95, use_standard_error=True,
+)
+
+coverage_long = (
+    summary.stack(level=["draw", "stat"])
+    .rename("coverage")
+    .reset_index()
+    .rename(columns={"level_0": "year", "level_1": "vaccine"})
+)
+coverage_long = coverage_long[
+    (coverage_long["year"] >= 2025) & (coverage_long["year"] <= 2040)
+]
+print("TLO coverage rows (2025-2040):", len(coverage_long))
+coverage_long.to_csv(OUTDIR + "tlo_coverage_by_year_2025_2040.csv", index=False)
+
+
+# 
+deficit = pd.read_csv(DEFICIT_PATH)
+print("\nfacility-level deficit rows:", len(deficit))
+
+# 
+weights = pd.read_csv(WEIGHTS_PATH)
+facility_district = weights[["matched_fname", "district"]].drop_duplicates()
+
+deficit = deficit.merge(facility_district, on="matched_fname", how="inner")
+print("rows after district join:", len(deficit))
+
+# 
+n_before = len(deficit)
+disrupted = deficit[deficit["deficit_epi"] > 0].copy()
+print(f"restricted to deficit_epi > 0: {len(disrupted)} rows "
+      f"(dropped {n_before - len(disrupted)} non-positive rows)")
+
+# 
+district_month = (
+    disrupted.groupby(["scenario", "district", "year", "month_no"])
+    .agg(disrupted_total=("deficit_epi", "sum"),
+         baseline_total=("pred_epi_M0", "sum"))
+    .reset_index()
+)
+district_month["district_month_pct_deficit"] = (
+    district_month["disrupted_total"] / district_month["baseline_total"]
+)
+print(f"\ndistrict-month rows: {len(district_month)}")
+district_month.to_csv(OUTDIR + "district_month_ratio_deficit_2025_2040.csv", index=False)
+
+#
+national_month = (
+    district_month.groupby(["scenario", "year", "month_no"])
+    .agg(disrupted_total=("disrupted_total", "sum"),
+         baseline_total=("baseline_total", "sum"))
+    .reset_index()
+)
+national_month["national_pct_deficit"] = (
+    national_month["disrupted_total"] / national_month["baseline_total"]
+)
+print(f"national-month rows: {len(national_month)}")
+national_month.to_csv(OUTDIR + "national_month_ratio_deficit_2025_2040.csv", index=False)
+
+
+national_annual = (
+    national_month.groupby(["scenario", "year"])["national_pct_deficit"]
+    .mean()
+    .reset_index()
+    .rename(columns={"scenario": "climate_scenario"})
+)
+print("\nnational annual deficit rows:", len(national_annual))
+print(national_annual.groupby("climate_scenario")["national_pct_deficit"].describe()[["mean", "min", "max"]])
+national_annual.to_csv(OUTDIR + "national_annual_pct_deficit_2025_2040.csv", index=False)
+
+
+# 
+central = coverage_long[coverage_long["stat"] == "central"].copy()
+
+merged = central.merge(national_annual, on="year", how="inner")
+print(f"\nmerged rows: {len(merged)} "
+      f"({central['year'].nunique()} years x {central['draw'].nunique()} draws x "
+      f"{len(VACCINE_COLS)} vaccines x {national_annual['climate_scenario'].nunique()} scenarios)")
+
+
+print("\nsign check - national_pct_deficit range:",
+      national_annual["national_pct_deficit"].min(), "to", national_annual["national_pct_deficit"].max())
+
+merged["coverage_adjusted"] = merged["coverage"] * (1 - merged["national_pct_deficit"])
+merged["coverage_deficit_pp"] = merged["coverage"] - merged["coverage_adjusted"]
+
+merged = merged.sort_values(["vaccine", "draw", "climate_scenario", "year"])
+merged.to_csv(OUTDIR + "tlo_coverage_deficit_2025_2040.csv", index=False)
+print(f"\nsaved: {OUTDIR}tlo_coverage_deficit_2025_2040.csv")
+print(merged.head(10).to_string())
+
+vaccine_summary = (
+    merged.groupby(["vaccine", "draw", "climate_scenario"])
+    .agg(mean_coverage=("coverage", "mean"),
+         mean_coverage_adjusted=("coverage_adjusted", "mean"),
+         mean_deficit_pp=("coverage_deficit_pp", "mean"))
+    .reset_index()
+    .sort_values("mean_deficit_pp", ascending=False)
+)
+vaccine_summary.to_csv(OUTDIR + "tlo_coverage_deficit_summary_2025_2040.csv", index=False)
+print(f"\nsaved: {OUTDIR}tlo_coverage_deficit_summary_2025_2040.csv")
+print(vaccine_summary.to_string())
+
+
+```
+
+final coverage in tlo_projection using coverage_2
+
+```{python}
+
+import matplotlib.pyplot as plt
+import pandas as pd
+SUMMARY_PATH = "/rds/general/user/sr325/home/dissertation/tlo_projections/coverage/tlo_coverage_deficit_summary_2025_2040.csv"
+OUTDIR       = "/rds/general/user/sr325/home/dissertation/tlo_projections/"
+SCENARIOS = ["lowest", "mean", "highest"]
+SCENARIO_OFFSET = {"lowest": 0.25, "mean": 0.0, "highest": -0.25}
+SCENARIO_COLOR  = {"lowest": "#7fb3d5", "mean": "#2c6e91", "highest": "#1a3e57"}
+VACCINE_LABELS = {
+    "epBcgCoverage":      "BCG",
+    "epOpv3Coverage":     "OPV (3 doses)",
+    "epDtp3Coverage":     "Pentavalent (3 doses)",
+    "epPneumo3Coverage":  "Pneumococcal (3 doses)",
+    "epRota2Coverage":    "Rotavirus (2 doses)",
+    "epMeasles2Coverage": "Measles (2 doses)",
+    "epRubellaCoverage":  "Rubella",
+    "epHpvCoverage":      "HPV",
+}
+df = pd.read_csv(SUMMARY_PATH)
+df["vaccine_label"] = df["vaccine"].map(VACCINE_LABELS)
+# fixed vaccine order: BAU's "mean" scenario deficit, used for both panels
+order = (
+    df[(df["draw"] == "Business As Usual") & (df["climate_scenario"] == "mean")]
+    .sort_values("mean_deficit_pp", ascending=True)["vaccine_label"]
+    .tolist()
+)
+vaccine_y = {v: i for i, v in enumerate(order)}
+DRAWS = ["Business As Usual", "Perfect World"]
+GREY  = "#999999"
+xmin = df["mean_coverage_adjusted"].min() - 2
+xmax = df["mean_coverage"].max() + 2
+fig, axes = plt.subplots(1, 2, figsize=(12, 6.5), sharey=True, sharex=True)
+for ax, draw in zip(axes, DRAWS):
+    d = df[df["draw"] == draw]
+    for scenario in SCENARIOS:
+        s = d[d["climate_scenario"] == scenario].set_index("vaccine_label").loc[order].reset_index()
+        y_pos = [vaccine_y[v] + SCENARIO_OFFSET[scenario] for v in s["vaccine_label"]]
+        colour = SCENARIO_COLOR[scenario]
+        ax.hlines(y_pos, s["mean_coverage_adjusted"], s["mean_coverage"],
+                   color=GREY, lw=1.2, zorder=1)
+        ax.scatter(s["mean_coverage"], y_pos, color=colour, s=40, zorder=3,
+                   edgecolor="white", linewidth=0.4)
+        ax.scatter(s["mean_coverage_adjusted"], y_pos, facecolor="white",
+                   edgecolor=colour, linewidth=1.3, s=40, zorder=3)
+    ax.set_yticks(list(vaccine_y.values()))
+    ax.set_yticklabels(order)
+    ax.set_title(draw, fontsize=12)
+    ax.set_xlabel("Mean coverage, 2025–2040 (%)")
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(-0.6, len(order) - 1 + 0.6)
+    ax.grid(axis="x", alpha=0.3)
+
+from matplotlib.lines import Line2D
+legend_elements = [
+    Line2D([0], [0], marker="o", color="none", markerfacecolor=SCENARIO_COLOR[s],
+           markeredgecolor="white", markersize=8, label=f"SSP245 {s} — unadjusted")
+    for s in SCENARIOS
+] + [
+    Line2D([0], [0], marker="o", color="none", markerfacecolor="white",
+           markeredgecolor=SCENARIO_COLOR["mean"], markeredgewidth=1.3,
+           markersize=8, label="Deficit-adjusted")
+]
+axes[1].legend(handles=legend_elements, loc="lower left", fontsize=7.5, frameon=True)
+fig.suptitle(
+    "precipitation-attributable coverage deficit,\nSSP245 lowest/mean/highest, 2025–2040",
+    y=1.04, fontsize=12,
+)
+fig.tight_layout()
+out_png = OUTDIR + "coverage_deficit_all_scenarios_2025_2040.png"
+fig.savefig(out_png, dpi=300, bbox_inches="tight")
+print("saved:", out_png)
+```

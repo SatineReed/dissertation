@@ -1,0 +1,390 @@
+---
+title: "regression_2_overview"
+format: html
+editor: visual
+---
+
+## Set up
+
+```{r}
+setwd("/rds/general/user/sr325/home/dissertation")
+rm(list=ls())
+
+
+library(reticulate)
+py_config()
+```
+
+## OLS
+
+```{python}
+
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy.stats import chi2
+from statsmodels.stats.stattools import durbin_watson
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+IN_DF5  = "/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_5.csv"
+OUT_DF6 = "/rds/general/user/sr325/home/dissertation/regression_2/final_merged_dhis2_6.csv"
+OUTDIR  = "/rds/general/user/sr325/home/dissertation/regression_2/"  
+
+
+# ------------------------------------------------
+df5 = pd.read_csv(IN_DF5)
+
+# 
+df5["time_index"] = (df5["year"] - df5["year"].min()) * 12 + df5["month_no"]
+df5 = df5.sort_values(["fname_norm", "time_index"]).reset_index(drop=True)
+
+df6 = df5.copy()
+
+# normalise 
+bad = [c for c in df6.columns if re.search(r"[^0-9a-zA-Z_]", c)]
+print("Sanitising:", bad)
+df6.columns = [re.sub(r"[^0-9a-zA-Z_]", "_", c) for c in df6.columns]
+
+df6.to_csv(OUT_DF6, index=False)
+print("Saved df6  shape =", df6.shape) #(43968, 71)
+
+
+# ----------------------------------------------
+protected = ['time_index', 'C(month_no)']
+
+#
+groups = ['ftype_', 'resid_', 'mowner_', 'newfacility_', 'dist_']
+dummy_predictors = []
+for prefix in groups:
+    cols = sorted([c for c in df6.columns if c.startswith(prefix)
+                   and c != 'dist_nearest_m'])      # 
+    dummy_predictors += cols[1:]                    # first level per group = reference
+
+# 
+continuous = ['a109__altitude', 'a109__latitude', 'a109__longitude', 'dist_nearest_m']
+droppable  = dummy_predictors + continuous
+
+# 
+missing = [c for c in droppable if c not in df6.columns]
+assert not missing, f"Columns not in df6: {missing}"
+print(f"\nSelectable terms: {len(droppable)} "
+      f"({len(dummy_predictors)} dummies + {len(continuous)} continuous)") #45 (41 dummies + 4 continuous)
+
+
+# --------------------------------
+def fit_aic_ols(terms):
+    formula = "log_epi_count ~ " + " + ".join(protected + terms)
+    m = smf.ols(formula, data=df6).fit()
+    return m.aic, m
+
+current = list(droppable)
+best_aic, _ = fit_aic_ols(current)
+print(f"\n[OLS] start: {len(current)} covariates, AIC = {best_aic:.2f}")
+
+improved = True
+while improved and current:
+    improved = False
+    trials = [(fit_aic_ols([t for t in current if t != term])[0], term)
+              for term in current]
+    trials.sort()
+    cand_aic, cand_term = trials[0]
+    if cand_aic < best_aic:
+        current.remove(cand_term)
+        best_aic = cand_aic
+        improved = True
+        print(f"[OLS] dropped {cand_term:35s} -> AIC {best_aic:.2f} ({len(current)} left)")
+
+print("\n[OLS] Final retained covariates:", current)
+
+
+# --backward AIC selection------------------------
+protected = protected + current      
+precip = [c for c in df6.columns if 'precip' in c.lower()]
+
+def fit_aic_ols_precip(precip_terms):
+    rhs = protected + precip_terms
+    m = smf.ols("log_epi_count ~ " + " + ".join(rhs), data=df6).fit()
+    return m.aic, m
+
+current_precip = list(precip)
+best_aic, _ = fit_aic_ols_precip(current_precip)
+print(f"\n[OLS] start: {len(current_precip)} precip terms, AIC = {best_aic:.2f}")
+
+improved = True
+while improved and current_precip:
+    improved = False
+    trials = [(fit_aic_ols_precip([t for t in current_precip if t != term])[0], term)
+              for term in current_precip]
+    trials.sort()
+    cand_aic, cand_term = trials[0]
+    if cand_aic < best_aic:
+        current_precip.remove(cand_term)
+        best_aic = cand_aic
+        improved = True
+        print(f"[OLS] dropped {cand_term:25s} -> AIC {best_aic:.2f} ({len(current_precip)} left)")
+
+print("\n[OLS] Retained precipitation terms:", current_precip)
+
+
+# -- -------------------------------
+M0_ols = smf.ols("log_epi_count ~ " + " + ".join(protected), data=df6).fit()
+M1_ols = smf.ols("log_epi_count ~ " + " + ".join(protected + current_precip), data=df6).fit()
+
+lr_stat = 2 * (M1_ols.llf - M0_ols.llf)
+df_diff = len(current_precip)
+p_value = chi2.sf(lr_stat, df_diff)
+
+print("\n[OLS] M0 AIC:", round(M0_ols.aic, 2), "| M1 AIC:", round(M1_ols.aic, 2))
+print("[OLS] M0 adj R2:", round(M0_ols.rsquared_adj, 4),
+      "| M1 adj R2:", round(M1_ols.rsquared_adj, 4))
+print(f"[OLS] LR stat = {lr_stat:.2f}, df = {df_diff}, p = {p_value:.4g}")
+
+
+
+# ---------------------------------------------
+def tidy(model, name):
+    res = pd.DataFrame({
+        "variable": model.params.index,
+        "coef":     model.params.values,
+        "std_err":  model.bse.values,
+        "p_value":  model.pvalues.values,
+    })
+    ci = model.conf_int(); ci.columns = ["ci_low", "ci_high"]
+    res = res.merge(ci, left_on="variable", right_index=True)
+    res["model"] = name
+    return res
+
+tidy(M0_ols,    "M0_OLS").to_csv(OUTDIR + "M0_OLS_coefficients.csv", index=False)
+tidy(M1_ols,    "M1_OLS").to_csv(OUTDIR + "M1_OLS_coefficients.csv", index=False)
+print("saved OLS coefficient CSVs")
+
+
+# --assumption checks-----------------------
+resid  = M1_ols.resid
+fitted = M1_ols.fittedvalues
+
+# Linearity homoscedasticity
+plt.figure(figsize=(7, 5))
+plt.scatter(fitted, resid, s=4, alpha=0.3)
+plt.axhline(0, color="red")
+plt.xlabel("Fitted"); plt.ylabel("Residuals"); plt.title("Residuals vs Fitted (M1 OLS)")
+plt.tight_layout()
+plt.savefig(OUTDIR + "M1_resid_vs_fitted.png", dpi=130); plt.close()
+
+# Normality
+sm.qqplot(resid, line="45", fit=True)
+plt.title("Q-Q plot (M1 OLS residuals)")
+plt.tight_layout()
+plt.savefig(OUTDIR + "M1_qq_residuals.png", dpi=130); plt.close()
+
+# Independence
+print("\nDurbin-Watson (M1):", round(durbin_watson(resid), 3)) 
+
+# Multicollinearity
+X_m1 = M1_ols.model.exog
+vif = (pd.DataFrame({
+            "feature": M1_ols.model.exog_names,
+            "VIF": [variance_inflation_factor(X_m1, i) for i in range(X_m1.shape[1])],
+        })
+       .sort_values("VIF", ascending=False)
+       .reset_index(drop=True))
+print("\nMax VIF (excl. Intercept):",
+      round(vif.loc[vif["feature"] != "Intercept", "VIF"].max(), 3))
+print(vif.head(20).to_string())
+
+```
+
+## Mixed effects model
+
+```{python}
+
+
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy.stats import chi2
+from statsmodels.stats.stattools import durbin_watson
+
+IN_DF5  = "/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_5.csv"
+OUT_DF6 = "/rds/general/user/sr325/home/dissertation/regression_2/final_merged_dhis2_6.csv"
+OUTDIR  = "/rds/general/user/sr325/home/dissertation/regression_2/"  
+
+
+# -----------------------------------------------------
+df5 = pd.read_csv(IN_DF5)
+
+# 
+df5["time_index"] = (df5["year"] - df5["year"].min()) * 12 + df5["month_no"]
+df5 = df5.sort_values(["fname_norm", "time_index"]).reset_index(drop=True)
+
+df6 = df5.copy()
+
+#
+bad = [c for c in df6.columns if re.search(r"[^0-9a-zA-Z_]", c)]
+print("Sanitising:", bad)
+df6.columns = [re.sub(r"[^0-9a-zA-Z_]", "_", c) for c in df6.columns]
+
+
+df6["year_c"] = df6["year"] - df6["year"].min() 
+
+df6.to_csv(OUT_DF6, index=False)
+print("TRAIN_MIN_YEAR =", df6["year"].min())
+
+# --------------------------------
+
+protected = ['year_c', 'C(month_no)']
+
+#
+groups = ['ftype_', 'resid_', 'mowner_', 'newfacility_', 'dist_']
+dummy_predictors = []
+for prefix in groups:
+    cols = sorted([c for c in df6.columns if c.startswith(prefix)
+                   and c != 'dist_nearest_m'])     # 
+    dummy_predictors += cols[1:]                   # first level per group = reference
+
+continuous = ['a109__altitude', 'a109__latitude', 'a109__longitude', 'dist_nearest_m']
+droppable  = dummy_predictors + continuous
+
+missing = [c for c in droppable if c not in df6.columns]
+assert not missing, f"Columns not in df6: {missing}"
+print(f"\nSelectable terms: {len(droppable)} "
+      f"({len(dummy_predictors)} dummies + {len(continuous)} continuous)") 
+
+# -----------------
+def fit_aic(terms):
+    formula = "log_epi_count ~ " + " + ".join(protected + terms)
+    m = smf.mixedlm(formula, data=df6, groups=df6['fname_norm']).fit(reml=False)
+    return m.aic, m
+
+current = list(droppable)
+best_aic, _ = fit_aic(current)
+print(f"\n[MixedLM] start: {len(current)} covariates, AIC = {best_aic:.2f}") 
+
+improved = True
+while improved and current:
+    improved = False
+    trials = [(fit_aic([t for t in current if t != term])[0], term)
+              for term in current]
+    trials.sort()
+    cand_aic, cand_term = trials[0]
+    if cand_aic < best_aic:
+        current.remove(cand_term)
+        best_aic = cand_aic
+        improved = True
+        print(f"[MixedLM] dropped {cand_term:35s} -> AIC {best_aic:.2f} ({len(current)} left)")
+
+print("\n[MixedLM] Final retained covariates:", current)
+
+# ------------------------
+protected = protected + current          # lock in retained covariates
+precip = [c for c in df6.columns if 'precip' in c.lower()]
+print(f"\n{len(precip)} precip candidates:", precip)
+
+def fit_aic_precip(precip_terms):
+    rhs = protected + precip_terms
+    m = smf.mixedlm("log_epi_count ~ " + " + ".join(rhs),
+                    data=df6, groups=df6['fname_norm']).fit(reml=False)
+    return m.aic, m
+
+current_precip = list(precip)
+best_aic, _ = fit_aic_precip(current_precip)
+print(f"[MixedLM] start: {len(current_precip)} precip terms, AIC = {best_aic:.2f}")
+
+improved = True
+while improved and current_precip:
+    improved = False
+    trials = [(fit_aic_precip([t for t in current_precip if t != term])[0], term)
+              for term in current_precip]
+    trials.sort()
+    cand_aic, cand_term = trials[0]
+    if cand_aic < best_aic:
+        current_precip.remove(cand_term)
+        best_aic = cand_aic
+        improved = True
+        print(f"[MixedLM] dropped {cand_term:25s} -> AIC {best_aic:.2f} ({len(current_precip)} left)")
+
+print("\n[MixedLM] Retained precipitation terms:", current_precip)
+
+
+
+# ---------------------------------
+M0 = smf.mixedlm("log_epi_count ~ " + " + ".join(protected),
+                 data=df6, groups=df6['fname_norm']).fit(reml=False)
+M1 = smf.mixedlm("log_epi_count ~ " + " + ".join(protected + current_precip),
+                 data=df6, groups=df6['fname_norm']).fit(reml=False)
+
+lr_stat = 2 * (M1.llf - M0.llf)
+df_diff = len(current_precip)
+p_value = chi2.sf(lr_stat, df_diff)
+
+print("\n[MixedLM] M0 AIC:", round(M0.aic, 2), "| M1 AIC:", round(M1.aic, 2))
+print("[MixedLM] M0 LL:", round(M0.llf, 2), "| M1 LL:", round(M1.llf, 2))
+print(f"[MixedLM] LR stat = {lr_stat:.2f}, df = {df_diff}, p = {p_value:.4g}")
+print(M1.summary())
+
+re_dict = M1.random_effects
+
+u_facility = pd.DataFrame(
+    {"fname_norm": list(re_dict.keys()),
+     "u_facility": [v.iloc[0] for v in re_dict.values()]}
+)
+
+print(f"\nExtracted {len(u_facility)} facility random intercepts")
+print(u_facility.head())
+print("u_facility range:", u_facility["u_facility"].min().round(3),
+      "to", u_facility["u_facility"].max().round(3))
+
+u_facility.to_csv(OUTDIR + "M1_random_intercepts.csv", index=False)
+
+# ------------------
+def tidy(model, name):
+    res = pd.DataFrame({
+        "variable": model.params.index,
+        "coef":     model.params.values,
+        "std_err":  model.bse.values,
+        "p_value":  model.pvalues.values,
+    })
+    ci = model.conf_int(); ci.columns = ["ci_low", "ci_high"]
+    res = res.merge(ci, left_on="variable", right_index=True)
+    res["model"] = name
+    return res
+
+m0_tab = tidy(M0, "M0")
+m1_tab = tidy(M1, "M1")
+m0_tab.to_csv(OUTDIR + "M0_2_coefficients.csv", index=False)
+m1_tab.to_csv(OUTDIR + "M1_2_coefficients.csv", index=False)
+
+#
+combined = (m0_tab[["variable", "coef", "p_value"]]
+            .rename(columns={"coef": "M0_coef", "p_value": "M0_p"})
+            .merge(m1_tab[["variable", "coef", "p_value"]]
+                   .rename(columns={"coef": "M1_coef", "p_value": "M1_p"}),
+                   on="variable", how="outer"))
+
+def sig_flag(p):
+    if pd.isna(p):
+        return pd.NA
+    return "*" if p < 0.05 else ""
+
+combined["M0_sig"] = combined["M0_p"].apply(sig_flag)
+combined["M1_sig"] = combined["M1_p"].apply(sig_flag)
+combined = combined[["variable", "M0_coef", "M0_p", "M1_coef", "M1_p", "M0_sig", "M1_sig"]]
+combined.to_csv(OUTDIR + "M0_M1_comparison.csv", index=False)
+
+#
+fit_summary = pd.DataFrame({
+    "metric": ["AIC", "Log-likelihood", "LR statistic", "df", "p_value", "n_obs", "n_groups"],
+    "M0_2": [M0.aic, M0.llf, "", "", "", M0.nobs, M0.model.n_groups],
+    "M1_2": [M1.aic, M1.llf, lr_stat, df_diff, p_value, M1.nobs, M1.model.n_groups],
+})
+fit_summary.to_csv(OUTDIR + "M0_M1_2_fit_summary.csv", index=False)
+
+
+
+```

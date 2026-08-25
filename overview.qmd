@@ -1,0 +1,703 @@
+---
+title: "Preprocessing"
+format: html
+editor: visual
+---
+
+## Initial stats overview
+
+This contains preprocessing for datasets and merging all datasets and scripts found in initial_stats folder
+
+## Set up
+
+```{r}
+setwd("/rds/general/user/sr325/home/dissertation")
+rm(list=ls())
+
+
+library(reticulate)
+py_config()
+
+```
+
+### Pre-processing and merging precipitation datasets and facility datasets
+
+-   making lag indicies
+
+-   haversine for nearest facility metric
+
+-   converting extreme values to na for altitude and national mean imputation for na for altitude
+
+-   merging facility and precipitaiton dataset using Damerau-Levenshtein matching on facility name with threshold of 80% likliness
+
+```{python}
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import jellyfish
+import re
+
+#1
+LAGS      = [1, 2, 3, 4, 9]
+THRESHOLD = 80
+
+# ── Facility dataset ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+facility = pd.read_csv(
+    "/rds/general/user/sr325/home/dissertation/original_dataset/facilities_with_lat_long_region.csv",
+    index_col=0,
+)
+print("facility:", facility.shape)  # original (1106, 1514)
+
+# columns that exist in the raw CSV
+raw_cols = [
+    "Fname", "newfacility", "A110", "Zonename", "Dist", "Ftype", "Resid",
+    "A106", "Mowner", "A113", "A105", "A109__Altitude", "A109__Latitude",
+    "A109__Longitude", "A109__Accuracy",
+]
+facility_subset = facility[raw_cols].copy().reset_index(drop=True)
+print("facility_subset:", facility_subset.shape)  # (1106, 15)
+facility_subset.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/facility_subset.csv", index=False)
+
+# ── Precipitation data ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+monthly_96 = (
+    pd.read_csv("/rds/general/user/sr325/home/dissertation/original_dataset/historical_monthly_total_by_all_facilities.csv", index_col=0)
+    .iloc[60:168]
+    .reset_index(drop=True)
+)
+max_5_96 = (
+    pd.read_csv("/rds/general/user/sr325/home/dissertation/original_dataset/historical_daily_total_by_all_facilities_five_day_cumulative.csv", index_col=0)
+    .iloc[60:168]
+    .reset_index(drop=True)
+)
+print("monthly_96:", monthly_96.shape) 
+print("max_5_96:  ", max_5_96.shape)    
+
+# Preprocessing normalise facility names──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"[^\w\s]", "", name)  
+    name = re.sub(r"\s+", "_", name)      
+    return name
+
+monthly_96.columns = [normalise_name_full(c) for c in monthly_96.columns]
+max_5_96.columns   = [normalise_name_full(c) for c in max_5_96.columns]
+facility_subset["Fname_norm"] = facility_subset["Fname"].apply(normalise_name_full)
+
+facility_names_norm = facility_subset["Fname_norm"].tolist()
+precip_cols_norm    = monthly_96.columns.tolist()
+
+print("first 5 normalised precip cols:", monthly_96.columns[:5].tolist())
+
+
+# Damerau-Levenshtein matching name────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def match_columns(precip_cols, wide_df):
+    rows = []
+    for i, col in enumerate(precip_cols):
+        best_score, best_name, best_fname = -1, None, None
+        for j, fname in enumerate(facility_names_norm):
+            dist  = jellyfish.damerau_levenshtein_distance(col, fname)
+            score = (1 - dist / max(len(col), len(fname))) * 100
+            if score > best_score:
+                best_score = score
+                best_name  = wide_df.columns[i]
+                best_fname = facility_subset["Fname"].iloc[j]
+        rows.append({
+            "precip_col":    best_name,
+            "matched_fname": best_fname,
+            "score":         round(best_score, 2),
+        })
+    return pd.DataFrame(rows)
+
+# monthly ────────────────────────
+match_df = match_columns(precip_cols_norm, monthly_96)
+good_matches = match_df[match_df["score"] >= THRESHOLD].copy()
+poor_matches = match_df[match_df["score"] <  THRESHOLD].copy()
+good_matches.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/good_matches.csv", index=False)
+poor_matches.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/poor_matches.csv", index=False)
+
+# max5 ──────────────────────────────
+
+match_df_max5      = match_columns(max_5_96.columns.tolist(), max_5_96)
+good_matches_max5  = match_df_max5[match_df_max5["score"] >= THRESHOLD].copy()
+poor_matches_max5  = match_df_max5[match_df_max5["score"] <  THRESHOLD].copy()
+print(f"\nmax5 good: {len(good_matches_max5)}  |  max5 poor: {len(poor_matches_max5)}")
+
+good_matches_max5.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/good_matches_max5.csv", index=False)
+poor_matches_max5.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/poor_matches_max5.csv", index=False)
+
+
+# normalised facility names that map to >1 facility row
+fac_norm_counts = facility_subset["Fname_norm"].value_counts()
+ambiguous_norm  = set(fac_norm_counts[fac_norm_counts > 1].index)
+print("Ambiguous normalised names:", ambiguous_norm)
+
+# precip columns that are duplicated after normalisation
+precip_dupes = {
+    c for c in set(monthly_96.columns) | set(max_5_96.columns)
+    if list(monthly_96.columns).count(c) > 1
+    or list(max_5_96.columns).count(c) > 1
+}
+print("Duplicate precip columns:", precip_dupes)
+
+to_drop = ambiguous_norm | precip_dupes
+print("Dropping:", to_drop)
+# drop from facility table
+facility_subset = facility_subset[~facility_subset["Fname_norm"].isin(to_drop)].reset_index(drop=True)
+# drop from both precip
+monthly_96 = monthly_96.loc[:, ~monthly_96.columns.isin(to_drop)]
+max_5_96   = max_5_96.loc[:, ~max_5_96.columns.isin(to_drop)]
+
+# Lag metrics──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def lag_to_long(df_wide, lag, base_name):
+    """Shift the wide frame by `lag` months, then melt to long."""
+    shifted = df_wide.shift(lag) if lag > 0 else df_wide
+    col = base_name if lag == 0 else f"{base_name}_lag{lag}"
+    return (
+        shifted.reset_index()
+        .melt(id_vars="index", var_name="precip_col", value_name=col)
+        .rename(columns={"index": "month_idx"})
+    )
+
+monthly_long = lag_to_long(monthly_96, 0, "monthly_precip")
+for L in LAGS:
+    monthly_long = monthly_long.merge(
+        lag_to_long(monthly_96, L, "monthly_precip"),
+        on=["month_idx", "precip_col"],
+    )
+
+max5_long = lag_to_long(max_5_96, 0, "max5_precip")
+for L in LAGS:
+    max5_long = max5_long.merge(
+        lag_to_long(max_5_96, L, "max5_precip"),
+        on=["month_idx", "precip_col"],
+    )
+
+print(f"\nmonthly_long: {monthly_long.shape}") #(116532, 8)
+print(f"max5_long:    {max5_long.shape}") #(116532, 8)
+
+print("\n── monthly_long head ──")
+print(monthly_long.head(15).to_string())
+print("\n── max5_long head ──")
+print(max5_long.head(15).to_string())
+
+
+
+monthly_long = monthly_long.merge(
+    good_matches[["precip_col", "matched_fname"]], on="precip_col", how="inner"
+)
+max5_long = max5_long.merge(
+    good_matches_max5[["precip_col", "matched_fname"]], on="precip_col", how="inner"
+)
+
+monthly_lag_cols = ["monthly_precip"] + [f"monthly_precip_lag{L}" for L in LAGS]
+max5_lag_cols    = ["max5_precip"]    + [f"max5_precip_lag{L}"    for L in LAGS]
+
+precip_long = monthly_long.merge(
+    max5_long[["month_idx", "matched_fname"] + max5_lag_cols],
+    on=["month_idx", "matched_fname"], how="inner",
+)
+print(f"precip_long: {precip_long.shape}") #(116532, 15)
+print("\n── precip_long head ──")
+print(precip_long.head(15).to_string())
+
+#────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# 2
+
+print(facility_subset[["A109__Latitude", "A109__Longitude"]].describe()) #in degrees
+
+either_na = facility_subset[
+    facility_subset["A109__Latitude"].isna() |
+    facility_subset["A109__Longitude"].isna()
+]
+print(f"{len(either_na)} facilities missing at least one coordinate")
+print(either_na[["Fname", "Dist", "A109__Latitude", "A109__Longitude"]].to_string())
+
+
+#───────────────────────────────────────────────────────────────────────────────────────────────────────
+def haversine_matrix(lat, lon):
+    """All-pairs great-circle distance in metres. lat/lon in degrees."""
+    lat = np.radians(lat.values)
+    lon = np.radians(lon.values)
+    dlat = lat[:, None] - lat[None, :]
+    dlon = lon[:, None] - lon[None, :]
+    a = np.sin(dlat/2)**2 + np.cos(lat)[:, None]*np.cos(lat)[None, :]*np.sin(dlon/2)**2
+    return 2 * 6_371_000 * np.arcsin(np.sqrt(a))   # Earth radius in metres
+
+fac_geo = facility_subset.dropna(subset=["A109__Latitude", "A109__Longitude"]).copy()
+D = haversine_matrix(fac_geo["A109__Latitude"], fac_geo["A109__Longitude"])
+
+np.fill_diagonal(D, np.inf)          # exclude self (distance 0) from the min
+fac_geo["dist_nearest_m"] = D.min(axis=1) # how far the nearest other facility is (metres)
+fac_geo["nearest_idx"]    = D.argmin(axis=1)
+fac_geo["nearest_fname"]  = fac_geo["Fname"].values[fac_geo["nearest_idx"]] #name of the nearest facility
+
+facility_subset = facility_subset.merge(
+    fac_geo[["Fname", "dist_nearest_m", "nearest_fname"]],
+    on="Fname", how="left",
+)
+
+#3 checks for missingness──────────────────────────────────────────────────────────────────────────────────────────────────────
+for c in ["A113", "A109__Accuracy", "A109__Altitude"]:
+    n   = facility_subset[c].isna().sum()
+    pct = facility_subset[c].isna().mean() * 100
+    print(f"{c}: {n} facilities missing ({pct:.1f}%)")
+
+print(facility_subset["A109__Altitude"].describe())
+
+before = facility_subset["A109__Altitude"].isna().sum()
+# keep values >= 0, set everything below 0 to NaN
+facility_subset["A109__Altitude"] = facility_subset["A109__Altitude"].where(
+    facility_subset["A109__Altitude"] >= 0, np.nan
+)
+after = facility_subset["A109__Altitude"].isna().sum()
+print(f"NaN before: {before} | NaN after: {after} | sentinels converted: {after - before}")
+print(facility_subset["A109__Altitude"].describe()) 
+#──────────────────────────────────────────────────
+facility_subset["altitude_imputed"] = facility_subset["A109__Altitude"].isna()
+mean_alt = facility_subset["A109__Altitude"].mean()
+facility_subset["A109__Altitude"] = facility_subset["A109__Altitude"].fillna(mean_alt)
+
+# 4───
+# Merge─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+cols_to_keep = raw_cols + ["dist_nearest_m", "nearest_fname", "altitude_imputed"]
+
+
+final_df = precip_long.merge(
+    facility_subset[cols_to_keep],
+    left_on="matched_fname", right_on="Fname", how="left",
+)
+
+meta_cols = [
+    "matched_fname", "Fname", "Ftype", "Dist", "Zonename", "newfacility",
+    "A110", "Resid", "A106", "A113", "A105", "A109__Altitude",
+    "A109__Latitude", "A109__Longitude", "A109__Accuracy", "Mowner", "dist_nearest_m", "nearest_fname",
+]
+final_df = (
+    final_df[meta_cols + ["month_idx"] + monthly_lag_cols + max5_lag_cols]
+    .sort_values(["matched_fname", "month_idx"])
+    .reset_index(drop=True)
+)
+
+
+# calendar year/month───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+final_df["year"]     = (final_df["month_idx"] // 12) + 2016
+final_df["month_no"] = (final_df["month_idx"] %  12) + 1
+
+final_df = final_df[final_df["month_idx"] >= 12].reset_index(drop=True)
+print(final_df.head(10).to_string())
+
+final_df.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/final_merged.csv", index=False)
+
+# Unmatched facilities
+matched_names = set(good_matches["matched_fname"].tolist())
+unmatched     = set(facility_subset["Fname"].tolist()) - matched_names
+print(f"\nFacilities with no precipitation data: {len(unmatched)}")
+print(sorted(unmatched))
+
+
+#missgingness──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+final_merged = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/final_merged.csv")
+
+na_count = final_merged.isna().sum()
+na_pct   = (na_count / len(final_merged) * 100).round(2)
+
+missing = pd.DataFrame({"na_count": na_count, "na_pct": na_pct})
+missing = missing[missing["na_count"] > 0].sort_values("na_count", ascending=False)
+print(f"Total rows: {len(final_merged)}")
+print(missing.to_string() if len(missing) else "No missing values in any column")
+
+
+```
+
+### dhis2 dataset preprocessing
+
+Check completeness of epi_completeness.csv downloaded dhis2.health.gov.mw
+
+```{python}
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+
+epi_completeness = pd.read_csv("/rds/general/user/sr325/home/dissertation/epi_completeness.csv")
+print(epi_completeness.shape) #168,2
+
+
+# ── Parse dates ────────────────────────────────────────────────────────────────
+epi_completeness["date"] = pd.to_datetime(epi_completeness["periodname"], format="%b-%y")
+epi_completeness = epi_completeness.sort_values("date").reset_index(drop=True)
+
+# ── Plot ───────────────────────────────────────────────────────────────────────
+plt.figure(figsize=(16, 6))
+plt.plot(epi_completeness["date"],
+         epi_completeness["% Reporting Completness - EPI MOH MALAWI Govt"],
+         color="#4878CF", linewidth=1.5)
+
+plt.xlabel("Month")
+plt.ylabel("% Reporting Completeness")
+plt.title("EPI Reporting Completeness – MOH Malawi Govt (2011–2024)")
+plt.xticks(rotation=45, ha="right")
+plt.grid(True, linestyle="--", alpha=0.5)
+plt.tight_layout()
+plt.savefig("/rds/general/user/sr325/home/dissertation/line_epi_completeness.png", dpi=300)
+plt.show()
+
+
+
+```
+
+### merged precipitation datasets and facility datasets and merging with dhis2 dataset
+
+Downloaded final_merged_dhis2_1.csv for epi counts from dhis2.health.gov.mw and merging with final_merged.csv which has facility level info and precipitation metrics, Damerau-Levenshtein matching with 99% threshold, using final_merged_dhis2_1.py script
+
+```{python}
+
+import pandas as pd
+import re
+import jellyfish
+
+# ── Load datasets ──────────────────────────────────────────────────────────────
+final_merged = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/final_merged.csv")
+print(final_merged.shape)          
+print(final_merged["Fname"].nunique())  
+
+dhis2 = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2/dhis2_facility_1.csv", index_col=0)
+print(dhis2.shape)          
+
+# ── Normalise column names ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def normalise_name_full(name):
+    name = str(name).lower().strip()
+    name = re.sub(r"&", " and ", name)
+    name = re.sub(r"\bst\b\.?", "saint", name)      
+    name = re.sub(r"\bprivate\b", "pvt", name)
+    name = re.sub(r"\(com\)\s*$", "", name)
+    name = re.sub(r"[^\w\s]", "", name)  
+    name = re.sub(r"\s+", "_", name)    
+    return name.strip("_")
+
+# apply normalisation to columns
+dhis2.columns = [normalise_name_full(col) for col in dhis2.columns]
+print(dhis2.columns[3:6].tolist())   # confirm lowercase + underscores
+
+# ── Define period and data columns ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+period_cols = ["periodname", "periodcode", "perioddescription"]
+data_cols   = [col for col in dhis2.columns if col not in period_cols]
+
+# ── under/over categorise ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+under_cols = [col for col in data_cols if "immunized_under" in col]
+over_cols  = [col for col in data_cols if "immunised_over" in col]
+
+print(f"under_1 columns: {len(under_cols)}")
+print(f"over_1 columns:  {len(over_cols)}")
+
+# ── facility names categorised───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+under_cols = [col for col in data_cols if "immunized_under" in col]
+over_cols  = [col for col in data_cols if "immunised_over" in col]
+
+def extract_facility_name(col):
+    col = col.replace("fully_immunized_under_1__dic_", "")
+    col = col.replace("fully_immunized_under_1_", "")
+    col = col.replace("fully_immunised_over_1__dic_", "")
+    col = col.replace("fully_immunised_over_1_", "")
+    return col.strip()
+
+facility_names = set(extract_facility_name(col) for col in data_cols)
+print(f"Unique facilities in dhis2: {len(facility_names)}")  # 1231
+
+# ── Aggregate ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+agg_dict = {}
+for facility in facility_names:
+    under_col = [col for col in under_cols if extract_facility_name(col) == facility]
+    over_col  = [col for col in over_cols  if extract_facility_name(col) == facility]
+    all_cols  = under_col + over_col
+    agg_dict[facility] = dhis2[all_cols].sum(axis=1)
+
+dhis2_agg = pd.concat([dhis2[period_cols], pd.DataFrame(agg_dict, index=dhis2.index)], axis=1)
+print(dhis2_agg.shape)  # (96, 1233)
+dhis2_agg.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_agg.csv", index=True)
+
+
+
+
+# ─merging final_merge dataset and dhis2_agg───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+#matching periodcode──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+print(dhis2_agg.index[:5].tolist())     
+print(final_merged[["year", "month_no", "month_idx"]].head())
+final_merged["periodcode"] = final_merged["year"] * 100 + final_merged["month_no"]
+print(final_merged["periodcode"].head())
+
+# ──changing format of dhis2_agg ──────────────────────────────────────────────────────────────
+dhis2_long = dhis2_agg.reset_index().melt(
+    id_vars=["periodid", "periodname", "periodcode", "perioddescription"],
+    var_name="facility_name",
+    value_name="epi_count"
+)
+
+print(dhis2_long.shape)     
+print(dhis2_long.head())
+
+# ──preprocessing names──────────────────────────────────────────────────────────────
+# normalised facility names from each dataset
+dhis2_facilities    = dhis2_long["facility_name"].unique().tolist()
+final_merged["Fname_norm"] = final_merged["Fname"].apply(normalise_name_full)
+final_facilities    = final_merged["Fname_norm"].unique().tolist()
+
+print(f"dhis2 facilities:        {len(dhis2_facilities)}")   # 1231
+print(f"final_merged facilities: {len(final_facilities)}")   # 1079
+
+# ── Damerau-Levenshtein matching ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+THRESHOLD = 99
+
+matches = []
+for i, dhis2_name in enumerate(dhis2_facilities):
+    best_match = None
+    best_score = -1
+
+    for j, fname in enumerate(final_facilities):
+        dist  = jellyfish.damerau_levenshtein_distance(dhis2_name, fname)
+        score = (1 - dist / max(len(dhis2_name), len(fname))) * 100
+
+        if score > best_score:
+            best_score = score
+            best_match = fname
+
+    matches.append({
+        "dhis2_name":    dhis2_name,
+        "matched_fname": best_match,
+        "score":         round(best_score, 2)
+    })
+
+match_df = pd.DataFrame(matches)
+
+good_matches = match_df[match_df["score"] >= THRESHOLD].copy()
+poor_matches = match_df[match_df["score"] <  THRESHOLD].copy()
+
+print(f"Total dhis2 facilities:  {len(match_df)}")
+print(f"Good matches (>= {THRESHOLD}): {len(good_matches)}")
+print(f"Poor matches (<  {THRESHOLD}): {len(poor_matches)}")
+
+# ── Save ──────────────────────────────────────────────────────────────────────
+good_matches.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/dhis2_good_matches.csv", index=False)
+poor_matches.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/96_folder/extra_for_merge_96_final/dhis2_poor_matches.csv", index=False)
+
+
+# ──add matched_fname to dhis2_long ──────────────────────────────────────────
+dhis2_long_filtered = dhis2_long.merge(
+    exact_matches[["dhis2_name", "matched_fname"]],
+    left_on="facility_name",
+    right_on="dhis2_name",
+    how="inner"
+)
+print(f"dhis2_long_filtered shape: {dhis2_long_filtered.shape}")   #new (508*25 = 48768, 8)
+
+# ── Add periodcode to final_merged ────────────────────────────────────────────
+final_merged["periodcode"] = final_merged["year"] * 100 + final_merged["month_no"]
+
+# ── merge───────────────────────────────────────
+final_df = final_merged.merge(
+    dhis2_long_filtered[["periodcode", "matched_fname", "epi_count"]],
+    left_on=["periodcode", "Fname_norm"],
+    right_on=["periodcode", "matched_fname"],
+    how="inner"
+)
+
+print(f"Final merged shape: {final_df.shape}") #(49056, 37)
+print(final_df.head())
+
+# ────────────────────────────────────────────────────────────────────────
+final_df.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_1.csv", index=False)
+```
+
+Remove high missingness from final_merged_dhis2_1.csv
+
+```{python}
+
+import pandas as pd
+import numpy as np
+
+final_df = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_1.csv")
+print(final_df.shape) 
+
+zero_per_facility = final_df.groupby("Fname").apply(
+    lambda x: (x["epi_count"] == 0).mean() * 100
+).round(1)
+
+print(f"Total facilities before removal: {len(zero_per_facility)}")
+
+# ──────────────────────────────────────
+high_missing = zero_per_facility[zero_per_facility >= 90].index.tolist()
+low_missing  = zero_per_facility[zero_per_facility <  90].index.tolist()
+
+print(len(high_missing))
+print(len(low_missing))
+
+# ────────────────────────────────────────
+final_df_clean = final_df[final_df["Fname"].isin(low_missing)].copy()
+
+print(f"\nShape before removal: {final_df.shape}")
+print(f"Shape after removal:  {final_df_clean.shape}")
+
+# ────────────────────────────────────────────────────────────────────────
+final_df_clean.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_2.csv", index=False)
+
+
+# % zeros before and after removal
+print("── Before removal ──")
+print(f"Total rows:    {len(final_df)}")
+print(f"Zero count:    {(final_df['epi_count'] == 0).sum()}")
+print(f"Zero %:        {(final_df['epi_count'] == 0).mean() * 100:.1f}%")
+
+print("\n── After removal ──")
+print(f"Total rows:    {len(final_df_clean)}")
+print(f"Zero count:    {(final_df_clean['epi_count'] == 0).sum()}")
+print(f"Zero %:        {(final_df_clean['epi_count'] == 0).mean() * 100:.1f}%")
+
+print(f"Facilities before removal: {final_df['Fname'].nunique()}") # 511
+print(f"Facilities after removal:  {final_df_clean['Fname'].nunique()}") #458
+
+#checking missingess across all columns
+final_df_clean = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_2.csv")
+
+# ── missingnesssummary────────────────────────────────────────────
+missingness = pd.DataFrame({
+    "na_count":    final_df_clean.isna().sum(),
+    "na_%":        (final_df_clean.isna().mean() * 100).round(1),
+    "zero_count":  (final_df_clean == 0).sum(),
+    "zero_%":      ((final_df_clean == 0).mean() * 100).round(1)
+})
+
+print(missingness.to_string())
+#only accuracy has na, deal with during one hot encoding as cannot convert to 0
+```
+
+log transform epi count where ε = 1 to allow for the calculation of logs when the number of epi counts delivered are 0
+
+```{python}
+
+
+import pandas as pd
+import numpy as np
+
+# checking facilities with 0 
+df = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_2.csv")
+
+any_zero = df.loc[df["epi_count"] == 0, "Fname"].unique()
+print(f"{len(any_zero)} facilities have at least one zero-count month")
+print(sorted(any_zero))
+#238 facilities have at least 1 zero-count month, no failities had na for epi count
+
+df["log_epi_count"] = np.log1p(df["epi_count"])   # log(1 + epi_count), so 0 -> log(1) = 0
+print(df["log_epi_count"].describe())
+df["log_epi_count"] = np.log1p(df["epi_count"])
+df.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_2.csv", index=False)
+
+
+df = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_2.csv")
+to_drop = ["matched_fname_x", "month_idx", "matched_fname_y", "epi_count", "nearest_fname", "A109__Accuracy", "periodcode"]
+df3 = df.drop(columns=to_drop)
+df3.to_csv("initial_stats/dhis2_matched/final_merged_dhis2_3.csv", index=False)
+
+
+```
+
+one-hot encoding for categorical variables
+
+```{python}
+
+import pandas as pd
+import numpy as np
+
+final_df = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_3.csv")
+print(final_df.shape)
+
+# ──────────────────────────────────────────────────────────────
+final_df = final_df.drop(columns=["A113"], errors="ignore")
+
+# ──────────────────────────────────────────────────────
+# exclude from one hot encoding: Fname, Fname_norm
+categorical_cols = ["Ftype", "Zonename", "newfacility", "A110",
+                    "Resid", "A106", "A105", "Mowner", "Dist"]
+
+# normalise
+for c in categorical_cols:
+    final_df[c] = (
+        final_df[c].astype(str)
+        .str.lower()
+        .str.strip()
+        .str.replace(r"\s+", "_", regex=True)   # collapse + replace internal spaces
+    )
+prefixes = [c.lower().strip() for c in categorical_cols]
+
+print("original", final_df.shape) #(43968, 30)
+encoded = pd.get_dummies(final_df[categorical_cols], prefix=prefixes, dtype=int)
+df4 = pd.concat([final_df.drop(columns=categorical_cols), encoded], axis=1)
+
+df4.columns = (
+    df4.columns
+    .str.lower()
+    .str.strip()
+    .str.replace(r"\s+", "_", regex=True)
+)
+
+print("after", df4.shape) #(43968, 83)
+df4.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_4.csv", index=False)
+
+```
+
+correlation matrix
+
+```{python}
+import matplotlib.pyplot as plt
+import numpy as np
+
+df4 = pd.read_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_4.csv")
+
+exclude = ["year", "month_no"]   # add "epi_count" too if both raw and log versions exist
+matrix_input = df4.select_dtypes(include="number").drop(columns=exclude, errors="ignore")
+corr = matrix_input.corr()
+
+fig, ax = plt.subplots(figsize=(16, 14))
+# correlation is bounded [-1, 1], so fix the scale and centre at 0
+im = ax.imshow(corr.values, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
+
+ax.set_xticks(range(len(corr.columns)))
+ax.set_yticks(range(len(corr.columns)))
+ax.set_xticklabels(corr.columns, rotation=90, fontsize=6)
+ax.set_yticklabels(corr.columns, fontsize=6)
+fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Correlation")
+ax.set_title("Correlation Matrix")
+plt.tight_layout()
+plt.savefig("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/correlation_heatmap.png", dpi=300)
+plt.show()
+
+drop_cols = [c for c in df4.columns if c.startswith(("a106_", "a105_", "zonename"))] #change to dist potentially
+df5 = df4.drop(columns=drop_cols, errors="ignore")
+df5.to_csv("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/final_merged_dhis2_5.csv", index=False)
+
+# ── second heatmap
+matrix_input5 = df5.select_dtypes(include="number").drop(columns=exclude, errors="ignore")
+corr5 = matrix_input5.corr()
+
+fig, ax = plt.subplots(figsize=(16, 14))
+im = ax.imshow(corr5.values, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
+ax.set_xticks(range(len(corr5.columns)))
+ax.set_yticks(range(len(corr5.columns)))
+ax.set_xticklabels(corr5.columns, rotation=90, fontsize=6)
+ax.set_yticklabels(corr5.columns, fontsize=6)
+fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Correlation")
+ax.set_title("Correlation Matrix (a105, a106, a110 dropped)")
+plt.tight_layout()
+plt.savefig("/rds/general/user/sr325/home/dissertation/initial_stats/dhis2_matched/correlation_heatmap_df5.png", dpi=300)
+plt.show()
+
+
+```
